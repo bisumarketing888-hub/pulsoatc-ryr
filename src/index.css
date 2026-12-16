@@ -1,0 +1,466 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  /* Bisutería 888 — Obsidiana & Oro Palette */
+  --color-obsidian-950: #09090b;
+  --color-obsidian-900: #111114;
+  --color-obsidian-850: #17171c;
+  --color-obsidian-800: #24242c;
+  --color-obsidian-700: #33333f;
+
+  --color-gold-100: #fbf3db;
+  --color-gold-200: #f6e4b5;
+  --color-gold-300: #ebd089;
+  --color-gold-400: #d4af37;
+  --color-gold-500: #c59b27;
+  --color-gold-600: #a67c18;
+  --color-gold-950: #231a06;
+}
+
+@layer base {
+  html {
+    color-scheme: light;
+  }
+
+  html.dark {
+    color-scheme: dark;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: #f8fafc;
+    color: #0f172a;
+    transition: background-color 180ms ease, color 180ms ease;
+  }
+
+  html.dark body {
+    background-color: #09090b;
+    color: #f4f1ea;
+    letter-spacing: 0.005em;
+  }
+
+  html.dark ::selection {
+    background-color: rgba(212, 175, 55, 0.32);
+    color: #fbf3db;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ============================================================================
+   PULSOATC — TEMA OBSIDIANA Y ORO (Modo Oscuro Ejecutivo para Bisutería 888)
+   Mapea todas las vistas del CRM de forma coherente y con alto contraste AA/AAA
+   sin alterar el Modo Claro original.
+   ============================================================================ */
+
+html.dark {
+  /* Custom obsidian & gold scrollbar */
+  scrollbar-color: #33333f #111114;
+}
+
+html.dark ::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+html.dark ::-webkit-scrollbar-track {
+  background: #0e0e12;
+}
+
+html.dark ::-webkit-scrollbar-thumb {
+  background: #2b2b35;
+  border-radius: 999px;
+}
+
+html.dark ::-webkit-scrollbar-thumb:hover {
+  background: rgba(212, 175, 55, 0.55);
+}
+
+/* Core surfaces — pure deep obsidian with zero washed-out grays */
+html.dark .bg-slate-50,
+html.dark .bg-slate-50\/50,
+html.dark .bg-slate-50\/60,
+html.dark .bg-slate-50\/70,
+html.dark .bg-slate-50\/80,
+html.dark .bg-slate-50\/90,
+html.dark .bg-slate-50\/95 {
+  background-color: #09090b !important;
+}
+
+html.dark .bg-white,
+html.dark .bg-white\/90,
+html.dark .bg-white\/95 {
+  background-color: #111114 !important;
+}
+
+/* Preserve pure white quiet-zone around QR codes so phone cameras always scan reliably */
+html.dark .qr-white-surface,
+html.dark img[alt*="QR"],
+html.dark img[alt*="qr"] {
+  background-color: #ffffff !important;
+}
+
+html.dark .bg-slate-100,
+html.dark .bg-slate-100\/70,
+html.dark .bg-slate-100\/80,
+html.dark .bg-slate-100\/90 {
+  background-color: #16161b !important;
+}
+
+html.dark .bg-slate-200,
+html.dark .bg-slate-200\/70 {
+  background-color: #202028 !important;
+}
+
+html.dark .bg-slate-900 {
+  background-color: #d4af37 !important;
+  color: #09090b !important;
+}
+
+html.dark .bg-slate-900 svg {
+  color: #09090b !important;
+}
+
+html.dark .hover\:bg-slate-800:hover {
+  background-color: #ebd089 !important;
+}
+
+html.dark .hover\:bg-slate-50:hover,
+html.dark .hover\:bg-slate-50\/80:hover,
+html.dark .hover\:bg-slate-100:hover {
+  background-color: #1c1c23 !important;
+}
+
+html.dark .hover\:bg-slate-200:hover,
+html.dark .hover\:bg-slate-200\/70:hover {
+  background-color: #282833 !important;
+}
+
+/* Borders & Hairlines */
+html.dark .border-slate-100,
+html.dark .border-slate-200,
+html.dark .border-slate-200\/80,
+html.dark .divide-slate-100 > :not(:last-child),
+html.dark .divide-slate-200 > :not(:last-child) {
+  border-color: #24242d !important;
+}
+
+html.dark .border-slate-300 {
+  border-color: #343442 !important;
+}
+
+/* Typography hierarchy (warm ivory & champagne stone) */
+html.dark .text-slate-950,
+html.dark .text-slate-900,
+html.dark .text-slate-800 {
+  color: #f4f1ea !important;
+}
+
+html.dark .text-slate-700 {
+  color: #ddd8ce !important;
+}
+
+html.dark .text-slate-600 {
+  color: #b4afa4 !important;
+}
+
+html.dark .text-slate-500 {
+  color: #8f8a80 !important;
+}
+
+html.dark .text-slate-400 {
+  color: #6e6a62 !important;
+}
+
+html.dark .hover\:text-slate-900:hover,
+html.dark .hover\:text-slate-800:hover {
+  color: #fbf3db !important;
+}
+
+/* Checkboxes & radios in metallic gold */
+html.dark input[type="checkbox"],
+html.dark input[type="radio"] {
+  accent-color: #d4af37;
+}
+
+/* Inputs, textareas, selects */
+html.dark input:not([type="checkbox"]):not([type="radio"]),
+html.dark textarea,
+html.dark select {
+  background-color: #17171d !important;
+  border-color: #2e2e3a !important;
+  color: #f4f1ea !important;
+}
+
+html.dark input:not([type="checkbox"]):not([type="radio"])::placeholder,
+html.dark textarea::placeholder {
+  color: #78746c !important;
+}
+
+html.dark input:not([type="checkbox"]):not([type="radio"]):focus,
+html.dark textarea:focus,
+html.dark select:focus {
+  border-color: #d4af37 !important;
+  box-shadow: 0 0 0 2px rgba(212, 175, 55, 0.16) !important;
+}
+
+/* Primary Blue Accents -> Metallic Gold Accents in Obsidian & Gold Theme */
+html.dark .bg-blue-700,
+html.dark .bg-blue-600 {
+  background: linear-gradient(135deg, #d4af37 0%, #b88b1e 100%) !important;
+  color: #09090b !important;
+  border-color: rgba(235, 208, 137, 0.35) !important;
+  font-weight: 600;
+}
+
+html.dark .bg-blue-700 svg,
+html.dark .bg-blue-600 svg {
+  color: #09090b !important;
+}
+
+html.dark .hover\:bg-blue-800:hover,
+html.dark .hover\:bg-blue-700:hover {
+  background: linear-gradient(135deg, #e5c354 0%, #c99a28 100%) !important;
+  color: #09090b !important;
+}
+
+html.dark .bg-blue-50,
+html.dark .bg-blue-50\/50,
+html.dark .bg-blue-50\/60,
+html.dark .bg-blue-50\/70,
+html.dark .bg-blue-50\/80,
+html.dark .bg-indigo-50,
+html.dark .bg-indigo-50\/50,
+html.dark .bg-indigo-50\/70 {
+  background-color: rgba(212, 175, 55, 0.11) !important;
+}
+
+html.dark .bg-blue-100,
+html.dark .hover\:bg-blue-50:hover,
+html.dark .hover\:bg-blue-100:hover,
+html.dark .hover\:bg-indigo-50:hover,
+html.dark .hover\:bg-indigo-100:hover {
+  background-color: rgba(212, 175, 55, 0.2) !important;
+}
+
+html.dark .border-blue-200,
+html.dark .border-blue-300,
+html.dark .border-blue-500,
+html.dark .border-blue-600,
+html.dark .border-indigo-200,
+html.dark .border-indigo-300 {
+  border-color: rgba(212, 175, 55, 0.42) !important;
+}
+
+html.dark .text-blue-600,
+html.dark .text-blue-700,
+html.dark .text-blue-800,
+html.dark .text-blue-900,
+html.dark .text-blue-950,
+html.dark .text-indigo-600,
+html.dark .text-indigo-700,
+html.dark .text-indigo-800,
+html.dark .text-indigo-900,
+html.dark .text-indigo-950 {
+  color: #f3d98b !important;
+}
+
+/* Emerald / Teal / Success tones tuned for deep Obsidian contrast */
+html.dark .bg-emerald-50,
+html.dark .bg-emerald-50\/20,
+html.dark .bg-emerald-50\/35,
+html.dark .bg-emerald-50\/40,
+html.dark .bg-emerald-50\/50,
+html.dark .bg-emerald-50\/60,
+html.dark .bg-emerald-50\/70,
+html.dark .bg-teal-50 {
+  background-color: rgba(16, 185, 129, 0.1) !important;
+}
+
+html.dark .bg-emerald-100,
+html.dark .bg-teal-100,
+html.dark .hover\:bg-emerald-50:hover,
+html.dark .hover\:bg-emerald-100:hover {
+  background-color: rgba(16, 185, 129, 0.18) !important;
+}
+
+html.dark .border-emerald-200,
+html.dark .border-emerald-200\/80,
+html.dark .border-emerald-300,
+html.dark .border-teal-200 {
+  border-color: rgba(16, 185, 129, 0.34) !important;
+}
+
+html.dark .text-emerald-700,
+html.dark .text-emerald-800,
+html.dark .text-emerald-900,
+html.dark .text-emerald-950 {
+  color: #6ee7b7 !important;
+}
+
+html.dark .text-teal-700,
+html.dark .text-teal-800 {
+  color: #5eead4 !important;
+}
+
+html.dark .bg-emerald-700 {
+  background: linear-gradient(135deg, #d4af37 0%, #b88b1e 100%) !important;
+  color: #09090b !important;
+}
+
+html.dark .bg-emerald-700 svg {
+  color: #09090b !important;
+}
+
+html.dark .hover\:bg-emerald-800:hover {
+  background: linear-gradient(135deg, #e5c354 0%, #c99a28 100%) !important;
+}
+
+/* Amber / Yellow (Cashea & Review warnings) harmonized with Gold */
+html.dark .bg-amber-50,
+html.dark .bg-amber-50\/25,
+html.dark .bg-amber-50\/50,
+html.dark .bg-amber-50\/60,
+html.dark .bg-amber-50\/70,
+html.dark .bg-yellow-50,
+html.dark .bg-yellow-50\/60,
+html.dark .bg-yellow-50\/70 {
+  background-color: rgba(212, 175, 55, 0.1) !important;
+}
+
+html.dark .bg-amber-100,
+html.dark .bg-amber-100\/70,
+html.dark .bg-amber-100\/80,
+html.dark .bg-amber-200,
+html.dark .bg-amber-200\/80,
+html.dark .bg-yellow-100,
+html.dark .hover\:bg-amber-50:hover,
+html.dark .hover\:bg-amber-100:hover {
+  background-color: rgba(212, 175, 55, 0.2) !important;
+}
+
+html.dark .border-amber-200,
+html.dark .border-amber-200\/80,
+html.dark .border-amber-300,
+html.dark .border-yellow-200,
+html.dark .border-yellow-300 {
+  border-color: rgba(212, 175, 55, 0.42) !important;
+}
+
+html.dark .text-amber-700,
+html.dark .text-amber-800,
+html.dark .text-amber-900,
+html.dark .text-amber-950,
+html.dark .text-yellow-800,
+html.dark .text-yellow-900 {
+  color: #f6e4b5 !important;
+}
+
+/* Red / Rose Alert tones */
+html.dark .bg-red-50,
+html.dark .bg-red-50\/25,
+html.dark .bg-red-50\/40,
+html.dark .bg-red-50\/60,
+html.dark .bg-rose-50 {
+  background-color: rgba(239, 68, 68, 0.11) !important;
+}
+
+html.dark .bg-red-100,
+html.dark .hover\:bg-red-100:hover {
+  background-color: rgba(239, 68, 68, 0.2) !important;
+}
+
+html.dark .border-red-200,
+html.dark .border-red-300,
+html.dark .border-rose-200 {
+  border-color: rgba(248, 113, 113, 0.36) !important;
+}
+
+html.dark .text-red-700,
+html.dark .text-red-800,
+html.dark .text-red-900,
+html.dark .text-rose-700,
+html.dark .text-rose-800 {
+  color: #fca5a5 !important;
+}
+
+html.dark .hover\:bg-red-50:hover {
+  background-color: rgba(239, 68, 68, 0.18) !important;
+}
+
+/* Subtle gold hairline glow on sidebar brand & active nav item */
+html.dark aside {
+  background-color: #0d0d10 !important;
+  border-right-color: rgba(212, 175, 55, 0.18) !important;
+}
+
+html.dark header {
+  background-color: #0f0f13 !important;
+  border-bottom-color: rgba(212, 175, 55, 0.16) !important;
+}
+
+html.dark .pulso-brand-title {
+  background: linear-gradient(135deg, #fbf3db 0%, #ebd089 48%, #c59b27 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent !important;
+}
+
+/* Ensure dark-surface modals/bubbles & theme toggle keep luxury contrast */
+html.dark .pulso-theme-toggle {
+  background-color: #16161b !important;
+  border-color: rgba(212, 175, 55, 0.38) !important;
+  color: #f6e4b5 !important;
+}
+
+html.dark .pulso-theme-toggle:hover {
+  background-color: #211d13 !important;
+  border-color: rgba(212, 175, 55, 0.65) !important;
+}
+
+html.dark .bg-slate-900 .text-blue-300 {
+  color: #09090b !important;
+  font-weight: 700;
+}
+
+html.dark .pulso-dark-modal {
+  background-color: #0e0e12 !important;
+  color: #f4f1ea !important;
+  border-color: rgba(212, 175, 55, 0.28) !important;
+}
+
+html.dark .pulso-dark-modal svg {
+  color: inherit !important;
+}
+
+html.dark .pulso-agent-bubble {
+  background-color: #1a1a21 !important;
+  border: 1px solid rgba(212, 175, 55, 0.28) !important;
+  color: #f4f1ea !important;
+}
+
+html.dark .pulso-agent-bubble svg {
+  color: #ebd089 !important;
+}
+
+html.dark .pulso-bot-bubble {
+  background: linear-gradient(135deg, #272011 0%, #1c170d 100%) !important;
+  border: 1px solid rgba(212, 175, 55, 0.52) !important;
+  color: #fbf7eb !important;
+}
+
+html.dark .pulso-bot-bubble svg {
+  color: #ebd089 !important;
+}
