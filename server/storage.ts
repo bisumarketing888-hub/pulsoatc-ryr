@@ -20,14 +20,14 @@ const DATA_DIR = process.env.DATA_DIR?.trim()
 const LOCAL_STORE_PATH = path.resolve(DATA_DIR, 'guiabot-store.json');
 
 export const DEFAULT_SETTINGS: AppSettings = {
-  storeName: 'Bisutería 888',
+  storeName: 'BISUTERIA R&R',
   blacklistPhones: [],
   messageTemplate: DEFAULT_MESSAGE_TEMPLATE,
   minDelaySec: 5,
   maxDelaySec: 9,
   whatsappEngine: 'baileys',
   evolutionApiUrl: process.env.EVOLUTION_API_URL || '',
-  evolutionInstance: process.env.EVOLUTION_INSTANCE || 'guiabot-bisuteria888',
+  evolutionInstance: process.env.EVOLUTION_INSTANCE || 'guiabot-ryr',
   simulationMode: false,
   autoSendOnGreen: true,
   autoCaptureGroups: true,
@@ -381,13 +381,13 @@ class GuiasSupabaseStorage implements GuiasStorageAdapter {
           merged.messageTemplate =
             stripValePersonaFromGuideMessage(merged.messageTemplate) || DEFAULT_MESSAGE_TEMPLATE;
         }
-        return merged;
+        return { ...merged, storeName: DEFAULT_SETTINGS.storeName };
       } catch {
         return { ...DEFAULT_SETTINGS };
       }
     }
     const local = await this.loadLocal();
-    return { ...DEFAULT_SETTINGS, ...local.settings };
+    return { ...DEFAULT_SETTINGS, ...local.settings, storeName: DEFAULT_SETTINGS.storeName };
   }
 
   public async saveSettings(partial: Partial<AppSettings>): Promise<AppSettings> {
@@ -412,6 +412,7 @@ class GuiasSupabaseStorage implements GuiasStorageAdapter {
     const next: AppSettings = {
       ...current,
       ...partial,
+      storeName: DEFAULT_SETTINGS.storeName,
       blacklistPhones: uniqueBlacklist,
       minDelaySec: minDelay,
       maxDelaySec: maxDelay,

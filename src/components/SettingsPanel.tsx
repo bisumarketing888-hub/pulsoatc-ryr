@@ -47,7 +47,7 @@ export function SettingsPanel({
   onSaveSettings,
   hideIntegrationKit = false,
 }: SettingsPanelProps) {
-  const [storeName, setStoreName] = useState(settings.storeName || 'Bisutería 888');
+  const FIXED_STORE_NAME = 'BISUTERIA R&R';
   const [blacklist, setBlacklist] = useState<string[]>(
     Array.isArray(settings.blacklistPhones) ? settings.blacklistPhones : []
   );
@@ -77,7 +77,6 @@ export function SettingsPanel({
   const [saveError, setSaveError] = useState<string | null>(null);
 
   useEffect(() => {
-    setStoreName(settings.storeName || 'Bisutería 888');
     setBlacklist(Array.isArray(settings.blacklistPhones) ? settings.blacklistPhones : []);
     setTemplate(settings.messageTemplate);
     setMinDelaySec(settings.minDelaySec);
@@ -163,7 +162,7 @@ export function SettingsPanel({
       const safeMax = Math.max(safeMin, Math.min(45, Number(maxDelaySec) || 9));
       await onSaveSettings({
         ...settings,
-        storeName: storeName.trim() || 'Bisutería 888',
+        storeName: FIXED_STORE_NAME,
         blacklistPhones: blacklist,
         messageTemplate: template.trim(),
         minDelaySec: safeMin,
@@ -243,9 +242,9 @@ export function SettingsPanel({
             <input
               id="store-name"
               type="text"
-              value={storeName}
-              onChange={(e) => setStoreName(e.target.value)}
-              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+              value={FIXED_STORE_NAME}
+              readOnly
+              className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm font-medium text-slate-700 cursor-not-allowed focus:outline-none"
             />
           </div>
 

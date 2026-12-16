@@ -69,14 +69,14 @@ const EMPTY_PROGRESS: DispatchJobProgress = {
 };
 
 const INITIAL_SETTINGS: AppSettings = {
-  storeName: 'Bisutería 888',
+  storeName: 'BISUTERIA R&R',
   blacklistPhones: [],
   messageTemplate: DEFAULT_MESSAGE_TEMPLATE,
   minDelaySec: 5,
   maxDelaySec: 9,
   whatsappEngine: 'baileys',
   evolutionApiUrl: '',
-  evolutionInstance: 'guiabot-bisuteria888',
+  evolutionInstance: 'guiabot-ryr',
   simulationMode: false,
   autoSendOnGreen: true,
   autoCaptureGroups: true,
