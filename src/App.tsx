@@ -212,12 +212,6 @@ export default function App() {
             </form>
           </div>
         </div>
-
-        <footer className="py-4 text-center select-none pointer-events-none">
-          <span className="text-[11px] font-medium tracking-[0.18em] uppercase text-slate-400/70">
-            Powered by Bisuteria888
-          </span>
-        </footer>
       </div>
     );
   }
@@ -271,13 +265,6 @@ export default function App() {
           }}
         />
       </main>
-
-      {/* Marca de agua sutil en el pie de página */}
-      <footer className="py-5 text-center border-t border-slate-200/60 bg-slate-50/80 select-none">
-        <span className="text-[11px] font-medium tracking-[0.2em] uppercase text-slate-400/65">
-          Powered by Bisuteria888
-        </span>
-      </footer>
 
       {/* Modal integrado para vincular WhatsApp QR de la empresa */}
       {qrModalOpen && (

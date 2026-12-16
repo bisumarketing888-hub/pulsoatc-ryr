@@ -116,7 +116,7 @@ export function HistoryPanel({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `bisuteria888-historial-${dateFilter || 'todos'}.csv`;
+    a.download = `pulsoatc-historial-${dateFilter || 'todos'}.csv`;
     a.click();
     URL.revokeObjectURL(url);
   };
