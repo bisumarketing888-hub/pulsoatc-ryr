@@ -449,10 +449,10 @@ export function evaluateBatch(
 }
 
 export const PREVIOUS_DEFAULT_MESSAGE_TEMPLATE =
-  '¡Hola {nombre}! Tu pedido ya fue despachado por *{courier}* con destino a *{destino}*. Adjunto te enviamos la foto de tu guía Nº *{guia}*. ¡Gracias por tu compra!';
+  '¡Hola {nombre}! Tu pedido ya fue despachado por *{courier}* con destino a *{destino}*. Adjunto te enviamos la foto de tu guía Nº *{guia}*. ¡Gracias por tu compra!\n\nLe recordamos que tendrá *3 días de gracia* una vez que reciba la mercancía para poder hacer cualquier reclamo.';
 
 export const DEFAULT_MESSAGE_TEMPLATE =
-  '¡Hola {nombre}! Tu pedido ya fue despachado por *{courier}* con destino a *{destino}*. Adjunto te enviamos la foto de tu guía Nº *{guia}*. ¡Gracias por tu compra!\n\nLe recordamos que tendrá *3 días de gracia* una vez que reciba la mercancía para poder hacer cualquier reclamo.';
+  '¡Hola {nombre}! Tu pedido ya fue despachado por *{courier}* con destino a *{destino}*. Adjunto te enviamos la foto de tu guía Nº *{guia}*. ¡Gracias por tu compra!';
 
 export function stripValePersonaFromGuideMessage(text: string): string {
   return String(text || '')
