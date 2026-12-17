@@ -84,10 +84,27 @@ async function startServer() {
 
   const whatsapp = new StandaloneWhatsAppManager();
 
-  // Auto-reconnect saved WhatsApp session on startup
-  if (whatsapp.hasSavedSession()) {
+  // Auto-reconnect saved WhatsApp session on startup (restored from Supabase guiabot_kv or local fallback)
+  if (await whatsapp.hasSavedSession()) {
     void whatsapp.connect();
   }
+
+  // Graceful shutdown on Render rolling deploys: flush Supabase auth keys & close socket cleanly to prevent 440 session fights
+  const handleGracefulShutdown = async (signal: string) => {
+    console.log(`[PulsoATC] Recibido ${signal}; cerrando socket WhatsApp de forma segura...`);
+    try {
+      await whatsapp.shutdown();
+    } catch {
+      // ignore
+    }
+    process.exit(0);
+  };
+  process.once('SIGTERM', () => {
+    void handleGracefulShutdown('SIGTERM');
+  });
+  process.once('SIGINT', () => {
+    void handleGracefulShutdown('SIGINT');
+  });
 
   // Flush any green guides that arrived while WhatsApp was briefly reconnecting
   whatsapp.onConnected(() => {
@@ -181,9 +198,9 @@ async function startServer() {
     let waState = await whatsapp.getState();
     const actionsTaken: string[] = [];
 
-    if (waState.status !== 'connected' && whatsapp.hasSavedSession()) {
+    if (waState.status !== 'connected' && (await whatsapp.hasSavedSession())) {
       waState = await whatsapp.connect();
-      actionsTaken.push('Se intentó reconectar la sesión guardada de WhatsApp.');
+      actionsTaken.push('Se intentó reconectar la sesión guardada de WhatsApp desde Supabase.');
     }
 
     const hasGemini = Boolean(process.env.GEMINI_API_KEY?.trim());

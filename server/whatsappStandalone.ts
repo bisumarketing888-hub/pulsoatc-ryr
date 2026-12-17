@@ -1,17 +1,21 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import makeWASocket, {
   Browsers,
   DisconnectReason,
   downloadMediaMessage,
   fetchLatestBaileysVersion,
-  useMultiFileAuthState,
   type WASocket,
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import QRCode from 'qrcode';
 import type { GuiasWhatsAppAdapter } from './guiasModule/adapters.ts';
 import type { WhatsAppGroupSummary, WhatsAppState } from '../src/types/guiabot.ts';
+import { storage } from './storage.ts';
+import {
+  clearSupabaseAuth,
+  hasSavedSupabaseAuth,
+  useSupabaseAuthState,
+} from './supabaseAuthState.ts';
 
 export interface IncomingGroupPhoto {
   messageId: string;
@@ -55,11 +59,38 @@ export class StandaloneWhatsAppManager implements GuiasWhatsAppAdapter {
     updatedAt: new Date().toISOString(),
   };
   private connecting = false;
+  private shuttingDown = false;
+  private manualDisconnect = false;
+  private reconnectAttempts = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private watchdogTimer: ReturnType<typeof setInterval> | null = null;
+  private flushAuth: (() => Promise<void>) | null = null;
   private processedIds = new Set<string>();
   private groupMatcher: GroupMatcher | null = null;
   private groupPhotoCallback: GroupPhotoCallback | null = null;
   private connectedCallback: (() => void) | null = null;
+
+  constructor() {
+    // 45s watchdog: if the socket ever dropped without a pending timer while a saved session exists, auto-reconnect
+    this.watchdogTimer = setInterval(() => {
+      if (this.shuttingDown || this.manualDisconnect) return;
+      if (this.status.status === 'connected' || this.connecting || this.reconnectTimer) return;
+      void this.hasSavedSession().then((hasSession) => {
+        if (
+          hasSession &&
+          !this.shuttingDown &&
+          !this.manualDisconnect &&
+          !this.connecting &&
+          !this.reconnectTimer &&
+          this.status.status !== 'connected'
+        ) {
+          console.log('[WhatsApp Watchdog] Sesión guardada detectada en desconexión; reconectando automáticamente...');
+          void this.connect();
+        }
+      });
+    }, 45_000);
+    this.watchdogTimer.unref?.();
+  }
 
   public onGroupPhoto(matcher: GroupMatcher, callback: GroupPhotoCallback): void {
     this.groupMatcher = matcher;
@@ -70,35 +101,85 @@ export class StandaloneWhatsAppManager implements GuiasWhatsAppAdapter {
     this.connectedCallback = callback;
   }
 
-  public hasSavedSession(): boolean {
-    try {
-      return fs.existsSync(path.join(AUTH_DIR, 'creds.json'));
-    } catch {
-      return false;
-    }
+  public async hasSavedSession(): Promise<boolean> {
+    return hasSavedSupabaseAuth(storage, AUTH_DIR);
   }
 
   public async getState(): Promise<WhatsAppState> {
-    return { ...this.status };
+    return {
+      ...this.status,
+      persistenceBackend: storage.getBackendName(),
+    };
+  }
+
+  private scheduleReconnect(delayMs: number, reason: string): void {
+    if (this.shuttingDown || this.manualDisconnect) return;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    console.log(`[WhatsApp] Reconexión automática en ${Math.round(delayMs / 1000)}s (${reason})...`);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (!this.shuttingDown && !this.manualDisconnect) {
+        void this.connect();
+      }
+    }, delayMs);
+  }
+
+  public async shutdown(): Promise<void> {
+    this.shuttingDown = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.watchdogTimer) {
+      clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
+    }
+    try {
+      await this.flushAuth?.();
+    } catch {
+      // ignore flush error during shutdown
+    }
+    try {
+      this.sock?.end(undefined);
+    } catch {
+      // ignore socket close error
+    }
+    this.sock = null;
+    this.connecting = false;
   }
 
   public async connect(): Promise<WhatsAppState> {
+    if (this.shuttingDown) {
+      return this.getState();
+    }
+    this.manualDisconnect = false;
     if (this.status.status === 'connected' && this.sock) {
       return this.getState();
     }
     if (this.connecting) {
       return this.getState();
     }
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     this.connecting = true;
     this.status = {
       ...this.status,
       status: 'connecting',
+      persistenceBackend: storage.getBackendName(),
       lastError: null,
+      updatedAt: new Date().toISOString(),
     };
 
     try {
-      fs.mkdirSync(AUTH_DIR, { recursive: true });
-      const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+      await storage.init();
+      const { state, saveCreds, flush } = await useSupabaseAuthState(storage, AUTH_DIR);
+      this.flushAuth = flush;
+
       let version: [number, number, number] | undefined;
       try {
         const latest = await fetchLatestBaileysVersion();
@@ -114,21 +195,30 @@ export class StandaloneWhatsAppManager implements GuiasWhatsAppAdapter {
         browser: Browsers.ubuntu('PulsoATC-Guias'),
         syncFullHistory: false,
         markOnlineOnConnect: false,
+        keepAliveIntervalMs: 25_000,
+        connectTimeoutMs: 60_000,
+        retryRequestDelayMs: 500,
       });
 
       this.sock = sock;
-      sock.ev.on('creds.update', saveCreds);
+      sock.ev.on('creds.update', () => {
+        void saveCreds();
+      });
 
       sock.ev.on('connection.update', async (update) => {
+        // Ignore stale events from a superseded socket instance
+        if (this.sock !== sock) return;
         const { connection, lastDisconnect, qr } = update;
 
         if (qr) {
+          this.connecting = false;
           try {
             const qrDataUrl = await QRCode.toDataURL(qr, { width: 280, margin: 1 });
             this.status = {
               ...this.status,
               status: 'qr_ready',
               qrDataUrl,
+              persistenceBackend: storage.getBackendName(),
               lastError: null,
               updatedAt: new Date().toISOString(),
             };
@@ -137,6 +227,7 @@ export class StandaloneWhatsAppManager implements GuiasWhatsAppAdapter {
               ...this.status,
               status: 'qr_ready',
               qrDataUrl: null,
+              persistenceBackend: storage.getBackendName(),
               updatedAt: new Date().toISOString(),
             };
           }
@@ -144,6 +235,7 @@ export class StandaloneWhatsAppManager implements GuiasWhatsAppAdapter {
 
         if (connection === 'open') {
           this.connecting = false;
+          this.reconnectAttempts = 0;
           const rawId = sock.user?.id || '';
           const phoneDigits = rawId.split(':')[0]?.split('@')[0] || '';
           this.status = {
@@ -153,10 +245,14 @@ export class StandaloneWhatsAppManager implements GuiasWhatsAppAdapter {
             qrDataUrl: null,
             connectedPhone: phoneDigits ? `+${phoneDigits}` : null,
             connectedName: sock.user?.name || null,
+            persistenceBackend: storage.getBackendName(),
             lastError: null,
             updatedAt: new Date().toISOString(),
           };
-          console.log(`[WhatsApp] Conectado como ${this.status.connectedPhone || 'WhatsApp'}`);
+          console.log(
+            `[WhatsApp] Conectado como ${this.status.connectedPhone || 'WhatsApp'} (persistencia: ${storage.getBackendName()})`
+          );
+          void saveCreds();
           try {
             this.connectedCallback?.();
           } catch {
@@ -165,16 +261,17 @@ export class StandaloneWhatsAppManager implements GuiasWhatsAppAdapter {
         } else if (connection === 'close') {
           this.connecting = false;
           this.sock = null;
+          if (this.shuttingDown || this.manualDisconnect) {
+            return;
+          }
+
           const errCode = (lastDisconnect?.error as { output?: { statusCode?: number } })?.output
             ?.statusCode;
           const loggedOut = errCode === DisconnectReason.loggedOut;
 
           if (loggedOut) {
-            try {
-              fs.rmSync(AUTH_DIR, { recursive: true, force: true });
-            } catch {
-              // ignore cleanup error
-            }
+            await clearSupabaseAuth(storage, AUTH_DIR);
+            this.reconnectAttempts = 0;
             this.status = {
               ...this.status,
               engine: 'baileys',
@@ -182,21 +279,33 @@ export class StandaloneWhatsAppManager implements GuiasWhatsAppAdapter {
               qrDataUrl: null,
               connectedPhone: null,
               connectedName: null,
-              lastError: 'Sesión cerrada desde el teléfono. Escanea el QR nuevamente.',
+              persistenceBackend: storage.getBackendName(),
+              lastError: 'Sesión cerrada desde el teléfono (401). Escanea el QR nuevamente.',
               updatedAt: new Date().toISOString(),
             };
           } else {
+            this.reconnectAttempts += 1;
+            let delayMs: number;
+            if (errCode === DisconnectReason.restartRequired) {
+              // 515: normal post-QR handshake restart -> reconnect right away
+              delayMs = 1_000;
+            } else if (errCode === DisconnectReason.connectionReplaced) {
+              // 440: brief overlap during Render rolling deploy -> wait cleanly so instances don't fight
+              delayMs = 12_000;
+            } else {
+              // Bounded exponential backoff: 2s -> 4s -> 8s -> max 15s
+              delayMs = Math.min(15_000, 2_000 * Math.pow(2, Math.min(3, this.reconnectAttempts - 1)));
+            }
+
             this.status = {
               ...this.status,
               status: 'disconnected',
               qrDataUrl: null,
-              lastError: `Desconectado (código ${errCode || 'red'}). Reintentando...`,
+              persistenceBackend: storage.getBackendName(),
+              lastError: `Reconexión automática en curso (código ${errCode || 'red'})...`,
               updatedAt: new Date().toISOString(),
             };
-            if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
-            this.reconnectTimer = setTimeout(() => {
-              void this.connect();
-            }, 4000);
+            this.scheduleReconnect(delayMs, `código ${errCode || 'red'}`);
           }
         }
       });
@@ -346,11 +455,15 @@ export class StandaloneWhatsAppManager implements GuiasWhatsAppAdapter {
   }
 
   public async disconnect(logout = false): Promise<WhatsAppState> {
+    this.manualDisconnect = true;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
     try {
+      if (!logout) {
+        await this.flushAuth?.();
+      }
       if (logout && this.sock) {
         await this.sock.logout();
       } else {
@@ -360,14 +473,11 @@ export class StandaloneWhatsAppManager implements GuiasWhatsAppAdapter {
       // ignore
     }
     if (logout) {
-      try {
-        fs.rmSync(AUTH_DIR, { recursive: true, force: true });
-      } catch {
-        // ignore
-      }
+      await clearSupabaseAuth(storage, AUTH_DIR);
     }
     this.sock = null;
     this.connecting = false;
+    this.reconnectAttempts = 0;
     this.status = {
       ...this.status,
       engine: 'baileys',
@@ -375,6 +485,7 @@ export class StandaloneWhatsAppManager implements GuiasWhatsAppAdapter {
       qrDataUrl: null,
       connectedPhone: null,
       connectedName: null,
+      persistenceBackend: storage.getBackendName(),
       lastError: null,
       updatedAt: new Date().toISOString(),
     };
