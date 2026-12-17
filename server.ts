@@ -89,12 +89,22 @@ async function startServer() {
     void whatsapp.connect();
   }
 
-  // 24/7 Group Photo Listener for ZOOM & MRW groups
+  // Flush any green guides that arrived while WhatsApp was briefly reconnecting
+  whatsapp.onConnected(() => {
+    void groupInbox.flushPendingGreenAutoDispatches();
+  });
+
+  // 24/7 Group Photo Listener for ZOOM, MRW, DOMESA & TEALCA groups (including self-sent messages from same number)
   whatsapp.onGroupPhoto(
     async (groupJid) => {
       const settings = await storage.getSettings();
       if (!settings.autoCaptureGroups) return false;
-      const targets = [settings.zoomGroupJid, settings.mrwGroupJid].filter(Boolean);
+      const targets = [
+        settings.zoomGroupJid,
+        settings.mrwGroupJid,
+        settings.domesaGroupJid,
+        settings.tealcaGroupJid,
+      ].filter(Boolean);
       return targets.includes(groupJid);
     },
     async (photo) => {
@@ -104,6 +114,10 @@ async function startServer() {
           ? 'ZOOM'
           : photo.groupJid === settings.mrwGroupJid
           ? 'MRW'
+          : photo.groupJid === settings.domesaGroupJid
+          ? 'DOMESA'
+          : photo.groupJid === settings.tealcaGroupJid
+          ? 'TEALCA'
           : 'OTRO';
 
       groupInbox.enqueueIncomingPhoto({
@@ -173,7 +187,13 @@ async function startServer() {
     }
 
     const hasGemini = Boolean(process.env.GEMINI_API_KEY?.trim());
-    const hasGroups = Boolean(settings.zoomGroupJid || settings.mrwGroupJid);
+    const configuredGroups = [
+      settings.zoomGroupName || (settings.zoomGroupJid ? 'ZOOM' : ''),
+      settings.mrwGroupName || (settings.mrwGroupJid ? 'MRW' : ''),
+      settings.domesaGroupName || (settings.domesaGroupJid ? 'DOMESA' : ''),
+      settings.tealcaGroupName || (settings.tealcaGroupJid ? 'TEALCA' : ''),
+    ].filter(Boolean);
+    const hasGroups = configuredGroups.length > 0;
 
     const checks = [
       {
@@ -195,10 +215,10 @@ async function startServer() {
       },
       {
         id: 'groups',
-        label: 'Grupos monitoreados (ZOOM / MRW)',
+        label: 'Grupos monitoreados (ZOOM / MRW / DOMESA / TEALCA)',
         status: hasGroups ? 'ok' : 'warn',
         detail: hasGroups
-          ? `Escuchando: ${[settings.zoomGroupName, settings.mrwGroupName].filter(Boolean).join(' · ')}`
+          ? `Escuchando: ${configuredGroups.join(' · ')}`
           : 'Sin grupos asignados aún (puedes configurarlos en Configuración o usar Despacho en Lote).',
       },
     ];

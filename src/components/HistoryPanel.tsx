@@ -15,10 +15,10 @@ interface HistoryPanelProps {
   records: DispatchHistoryRecord[];
   loading: boolean;
   dateFilter: string;
-  courierFilter: 'ALL' | 'ZOOM' | 'MRW';
+  courierFilter: 'ALL' | 'ZOOM' | 'MRW' | 'DOMESA' | 'TEALCA';
   statusFilter: 'ALL' | 'sent' | 'failed';
   onChangeDate: (date: string) => void;
-  onChangeCourier: (courier: 'ALL' | 'ZOOM' | 'MRW') => void;
+  onChangeCourier: (courier: 'ALL' | 'ZOOM' | 'MRW' | 'DOMESA' | 'TEALCA') => void;
   onChangeStatus: (status: 'ALL' | 'sent' | 'failed') => void;
   onRetryOne: (id: string) => Promise<void>;
   onRetryAllFailed: () => Promise<void>;
@@ -64,6 +64,8 @@ export function HistoryPanel({
   ).length;
   const zoomCount = visibleRecords.filter((r) => r.courier === 'ZOOM').length;
   const mrwCount = visibleRecords.filter((r) => r.courier === 'MRW').length;
+  const domesaCount = visibleRecords.filter((r) => r.courier === 'DOMESA').length;
+  const tealcaCount = visibleRecords.filter((r) => r.courier === 'TEALCA').length;
 
   const handleRetryClick = async (id: string) => {
     setRetryingId(id);
@@ -124,14 +126,14 @@ export function HistoryPanel({
   return (
     <div className="space-y-6">
       {/* Daily KPI Summary Strip */}
-      <section className="bg-white dark:bg-obsidian-900 border border-slate-200 dark:border-obsidian-800 rounded-xl p-5 grid grid-cols-2 sm:grid-cols-4 gap-4 sm:divide-x sm:divide-slate-200 dark:sm:divide-obsidian-800">
-        <div className="sm:pr-4">
+      <section className="bg-white dark:bg-obsidian-900 border border-slate-200 dark:border-obsidian-800 rounded-xl p-5 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4 lg:divide-x lg:divide-slate-200 dark:lg:divide-obsidian-800">
+        <div className="lg:pr-4">
           <div className="text-xs text-slate-500 dark:text-stone-400">Enviadas</div>
           <div className="mt-1 font-mono text-2xl font-semibold text-emerald-700 dark:text-emerald-400 tabular-nums">
             {sentCount}
           </div>
         </div>
-        <div className="sm:px-4">
+        <div className="lg:px-4">
           <div className="text-xs text-slate-500 dark:text-stone-400">Fallidas</div>
           <div
             className={`mt-1 font-mono text-2xl font-semibold tabular-nums ${
@@ -143,16 +145,28 @@ export function HistoryPanel({
             {failedCount}
           </div>
         </div>
-        <div className="sm:px-4">
+        <div className="lg:px-4">
           <div className="text-xs text-slate-500 dark:text-stone-400">Zoom</div>
           <div className="mt-1 font-mono text-2xl font-semibold text-slate-900 dark:text-gold-300 tabular-nums">
             {zoomCount}
           </div>
         </div>
-        <div className="sm:pl-4">
+        <div className="lg:px-4">
           <div className="text-xs text-slate-500 dark:text-stone-400">MRW</div>
           <div className="mt-1 font-mono text-2xl font-semibold text-slate-900 dark:text-gold-300 tabular-nums">
             {mrwCount}
+          </div>
+        </div>
+        <div className="lg:px-4">
+          <div className="text-xs text-slate-500 dark:text-stone-400">Domesa</div>
+          <div className="mt-1 font-mono text-2xl font-semibold text-slate-900 dark:text-gold-300 tabular-nums">
+            {domesaCount}
+          </div>
+        </div>
+        <div className="lg:pl-4">
+          <div className="text-xs text-slate-500 dark:text-stone-400">Tealca</div>
+          <div className="mt-1 font-mono text-2xl font-semibold text-slate-900 dark:text-gold-300 tabular-nums">
+            {tealcaCount}
           </div>
         </div>
       </section>
@@ -190,7 +204,7 @@ export function HistoryPanel({
                 aria-label="Filtrar por courier"
                 className="inline-flex items-center gap-1 p-1 bg-slate-100 dark:bg-obsidian-850 rounded-lg"
               >
-                {(['ALL', 'ZOOM', 'MRW'] as const).map((c) => (
+                {(['ALL', 'ZOOM', 'MRW', 'DOMESA', 'TEALCA'] as const).map((c) => (
                   <button
                     key={c}
                     type="button"

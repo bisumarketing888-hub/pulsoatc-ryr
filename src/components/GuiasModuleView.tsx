@@ -84,6 +84,10 @@ const INITIAL_SETTINGS: AppSettings = {
   zoomGroupName: '',
   mrwGroupJid: '',
   mrwGroupName: '',
+  domesaGroupJid: '',
+  domesaGroupName: '',
+  tealcaGroupJid: '',
+  tealcaGroupName: '',
 };
 
 function todayIsoDate(): string {
@@ -176,7 +180,7 @@ export function GuiasModuleView({
   const [historyDateFilter, setHistoryDateFilter] =
     useState<string>(todayIsoDate());
   const [historyCourierFilter, setHistoryCourierFilter] = useState<
-    'ALL' | 'ZOOM' | 'MRW'
+    'ALL' | 'ZOOM' | 'MRW' | 'DOMESA' | 'TEALCA'
   >('ALL');
   const [historyStatusFilter, setHistoryStatusFilter] = useState<
     'ALL' | 'sent' | 'failed'
@@ -194,6 +198,16 @@ export function GuiasModuleView({
   const hostBaileysRef = useRef<BaileysConnectionStatus | null>(hostBaileysStatus);
   const settingsRef = useRef<AppSettings>(INITIAL_SETTINGS);
   const alreadySentSetRef = useRef<Set<string>>(new Set());
+  const onUnauthorizedRef = useRef(onUnauthorized);
+  const rawHistoryCountRef = useRef(0);
+
+  useEffect(() => {
+    onUnauthorizedRef.current = onUnauthorized;
+  }, [onUnauthorized]);
+
+  useEffect(() => {
+    rawHistoryCountRef.current = rawHistoryRecords.length;
+  }, [rawHistoryRecords.length]);
 
   useEffect(() => {
     autoSendRef.current = autoSendOnGreen;
@@ -276,19 +290,31 @@ export function GuiasModuleView({
     alreadySentSetRef.current = alreadySentSet;
   }, [alreadySentSet]);
 
-  const refreshHistory = useCallback(async () => {
-    setHistoryLoading(true);
+  const refreshHistory = useCallback(async (silent = false) => {
+    const shouldShowSpinner = !silent && rawHistoryCountRef.current === 0;
+    if (shouldShowSpinner) {
+      setHistoryLoading(true);
+    }
     try {
       const res = await api.getHistory();
       setRawHistoryRecords(Array.isArray(res?.records) ? res.records : []);
     } catch (err) {
       if ((err as { status?: number })?.status === 401) {
-        onUnauthorized?.();
+        onUnauthorizedRef.current?.();
       }
     } finally {
-      setHistoryLoading(false);
+      if (shouldShowSpinner) {
+        setHistoryLoading(false);
+      }
     }
-  }, [onUnauthorized]);
+  }, []);
+
+  // Immediately refresh history in background whenever History tab is opened or date filter changes (zero reload flicker)
+  useEffect(() => {
+    if (activeTab === 'history') {
+      void refreshHistory(true);
+    }
+  }, [activeTab, historyDateFilter, refreshHistory]);
 
   const syncOrderMatchesForGuides = useCallback(async (targetGuides: GuideItem[]) => {
     const items = targetGuides
@@ -443,11 +469,12 @@ export function GuiasModuleView({
         guidesRef.current = evaluated;
         setGuides(evaluated);
         void syncOrderMatchesForGuides(evaluated);
+        void refreshHistory(true);
       } catch {
         // ignore transient polling error
       }
     },
-    [syncOrderMatchesForGuides]
+    [syncOrderMatchesForGuides, refreshHistory]
   );
 
   const loadModuleData = useCallback(async () => {
@@ -496,10 +523,10 @@ export function GuiasModuleView({
       if (loadedHealth && typeof loadedHealth === 'object' && 'ok' in loadedHealth) {
         setHealth(loadedHealth);
       }
-      await Promise.all([refreshHistory(), syncGroupInbox(true)]);
+      await Promise.all([refreshHistory(false), syncGroupInbox(true)]);
     } catch (err) {
       if ((err as { status?: number })?.status === 401) {
-        onUnauthorized?.();
+        onUnauthorizedRef.current?.();
         return;
       }
       setBatchError(
@@ -508,7 +535,7 @@ export function GuiasModuleView({
           : 'No se pudo cargar el módulo de guías.'
       );
     }
-  }, [refreshHistory, syncGroupInbox, onUnauthorized]);
+  }, [refreshHistory, syncGroupInbox]);
 
   useEffect(() => {
     void loadModuleData();

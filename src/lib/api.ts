@@ -250,7 +250,7 @@ export const api = {
       method: 'DELETE',
     }),
 
-  simulateGroupInbox: (courier: 'ZOOM' | 'MRW') =>
+  simulateGroupInbox: (courier: 'ZOOM' | 'MRW' | 'DOMESA' | 'TEALCA') =>
     apiFetch<{ ok: boolean; item?: GuideItem; error?: string }>(
       '/api/group-inbox/simulate',
       {

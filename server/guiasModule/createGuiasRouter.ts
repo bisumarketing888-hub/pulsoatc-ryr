@@ -102,6 +102,10 @@ const settingsPatchSchema = z.object({
   zoomGroupName: z.string().max(160).optional(),
   mrwGroupJid: z.string().max(120).optional(),
   mrwGroupName: z.string().max(160).optional(),
+  domesaGroupJid: z.string().max(120).optional(),
+  domesaGroupName: z.string().max(160).optional(),
+  tealcaGroupJid: z.string().max(120).optional(),
+  tealcaGroupName: z.string().max(160).optional(),
 });
 
 const dispatchEntrySchema = z.object({
@@ -110,7 +114,7 @@ const dispatchEntrySchema = z.object({
   lastName: z.string().max(120).default(''),
   cedula: z.string().max(32).optional(),
   phoneNormalized: z.string().min(10).max(24),
-  courier: z.enum(['ZOOM', 'MRW', 'OTRO']),
+  courier: z.enum(['ZOOM', 'MRW', 'DOMESA', 'TEALCA', 'OTRO']),
   trackingNumber: z.string().min(6).max(32),
   destination: z.string().max(180).default(''),
   imageUrl: z.string().max(15_000_000).optional(),
@@ -387,7 +391,11 @@ export function createGuiasRouter(options: GuiasRouterOptions): Router {
       phoneNormalized:
         typeof body.phoneNormalized === 'string' ? body.phoneNormalized : undefined,
       courier:
-        body.courier === 'ZOOM' || body.courier === 'MRW' || body.courier === 'OTRO'
+        body.courier === 'ZOOM' ||
+        body.courier === 'MRW' ||
+        body.courier === 'DOMESA' ||
+        body.courier === 'TEALCA' ||
+        body.courier === 'OTRO'
           ? body.courier
           : undefined,
       trackingNumber:
@@ -419,12 +427,24 @@ export function createGuiasRouter(options: GuiasRouterOptions): Router {
   });
 
   router.post('/group-inbox/simulate', masterAdminMiddleware, async (req, res) => {
-    const courier = req.body?.courier === 'MRW' ? 'MRW' : 'ZOOM';
+    const rawCourier = String(req.body?.courier || 'ZOOM').toUpperCase();
+    const courier: 'ZOOM' | 'MRW' | 'DOMESA' | 'TEALCA' =
+      rawCourier === 'MRW'
+        ? 'MRW'
+        : rawCourier === 'DOMESA'
+        ? 'DOMESA'
+        : rawCourier === 'TEALCA'
+        ? 'TEALCA'
+        : 'ZOOM';
     const settings = await storageAdapter.getSettings();
     const groupName =
       courier === 'ZOOM'
         ? settings.zoomGroupName || 'GUIAS ZOOM'
-        : settings.mrwGroupName || 'GUIAS MRW';
+        : courier === 'MRW'
+        ? settings.mrwGroupName || 'GUIAS MRW'
+        : courier === 'DOMESA'
+        ? settings.domesaGroupName || 'GUIAS DOMESA'
+        : settings.tealcaGroupName || 'GUIAS TEALCA';
     try {
       const item = await groupInbox.simulateGroupPhotoArrival(courier, groupName);
       res.json({ ok: true, item });

@@ -67,6 +67,10 @@ export function SettingsPanel({
   const [zoomGroupName, setZoomGroupName] = useState(settings.zoomGroupName || '');
   const [mrwGroupJid, setMrwGroupJid] = useState(settings.mrwGroupJid || '');
   const [mrwGroupName, setMrwGroupName] = useState(settings.mrwGroupName || '');
+  const [domesaGroupJid, setDomesaGroupJid] = useState(settings.domesaGroupJid || '');
+  const [domesaGroupName, setDomesaGroupName] = useState(settings.domesaGroupName || '');
+  const [tealcaGroupJid, setTealcaGroupJid] = useState(settings.tealcaGroupJid || '');
+  const [tealcaGroupName, setTealcaGroupName] = useState(settings.tealcaGroupName || '');
   const [groups, setGroups] = useState<WhatsAppGroupSummary[]>([]);
   const [loadingGroups, setLoadingGroups] = useState(false);
   const [groupsError, setGroupsError] = useState<string | null>(null);
@@ -87,6 +91,10 @@ export function SettingsPanel({
     setZoomGroupName(settings.zoomGroupName || '');
     setMrwGroupJid(settings.mrwGroupJid || '');
     setMrwGroupName(settings.mrwGroupName || '');
+    setDomesaGroupJid(settings.domesaGroupJid || '');
+    setDomesaGroupName(settings.domesaGroupName || '');
+    setTealcaGroupJid(settings.tealcaGroupJid || '');
+    setTealcaGroupName(settings.tealcaGroupName || '');
   }, [settings]);
 
   // Auto-load WhatsApp groups once when connected so ZOOM/MRW selectors are ready immediately
@@ -173,6 +181,10 @@ export function SettingsPanel({
         zoomGroupName,
         mrwGroupJid,
         mrwGroupName,
+        domesaGroupJid,
+        domesaGroupName,
+        tealcaGroupJid,
+        tealcaGroupName,
       });
       setSavedNotice('Configuración guardada y aplicada al semáforo.');
       setTimeout(() => setSavedNotice(null), 4000);
@@ -420,13 +432,14 @@ export function SettingsPanel({
             <div className="flex items-center gap-2">
               <Radio
                 className={`w-4 h-4 ${
-                  autoCaptureGroups && (zoomGroupJid || mrwGroupJid)
+                  autoCaptureGroups &&
+                  (zoomGroupJid || mrwGroupJid || domesaGroupJid || tealcaGroupJid)
                     ? 'text-emerald-700'
                     : 'text-slate-400'
                 }`}
               />
               <h2 className="text-base font-semibold text-slate-900">
-                Captura automática de grupos WhatsApp (ZOOM y MRW)
+                Captura automática de grupos WhatsApp (ZOOM, MRW, DOMESA y TEALCA)
               </h2>
             </div>
             <p className="text-xs text-slate-600 leading-relaxed">
@@ -578,6 +591,72 @@ export function SettingsPanel({
               <option value="">Sin grupo asignado</option>
               {mrwGroupJid && !groups.some((g) => g.jid === mrwGroupJid) && (
                 <option value={mrwGroupJid}>{mrwGroupName || mrwGroupJid}</option>
+              )}
+              {groups.map((g) => (
+                <option key={g.jid} value={g.jid}>
+                  {g.name}
+                  {g.participantCount ? ` (${g.participantCount} miembros)` : ''}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label
+              htmlFor="domesa-group-select"
+              className="block text-xs font-medium text-slate-700 mb-1.5"
+            >
+              Grupo de Guías DOMESA
+            </label>
+            <select
+              id="domesa-group-select"
+              value={domesaGroupJid}
+              onChange={(e) => {
+                const jid = e.target.value;
+                setDomesaGroupJid(jid);
+                const found = groups.find((g) => g.jid === jid);
+                setDomesaGroupName(found ? found.name : jid ? domesaGroupName : '');
+              }}
+              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+            >
+              <option value="">Sin grupo asignado</option>
+              {domesaGroupJid && !groups.some((g) => g.jid === domesaGroupJid) && (
+                <option value={domesaGroupJid}>
+                  {domesaGroupName || domesaGroupJid}
+                </option>
+              )}
+              {groups.map((g) => (
+                <option key={g.jid} value={g.jid}>
+                  {g.name}
+                  {g.participantCount ? ` (${g.participantCount} miembros)` : ''}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label
+              htmlFor="tealca-group-select"
+              className="block text-xs font-medium text-slate-700 mb-1.5"
+            >
+              Grupo de Guías TEALCA
+            </label>
+            <select
+              id="tealca-group-select"
+              value={tealcaGroupJid}
+              onChange={(e) => {
+                const jid = e.target.value;
+                setTealcaGroupJid(jid);
+                const found = groups.find((g) => g.jid === jid);
+                setTealcaGroupName(found ? found.name : jid ? tealcaGroupName : '');
+              }}
+              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+            >
+              <option value="">Sin grupo asignado</option>
+              {tealcaGroupJid && !groups.some((g) => g.jid === tealcaGroupJid) && (
+                <option value={tealcaGroupJid}>
+                  {tealcaGroupName || tealcaGroupJid}
+                </option>
               )}
               {groups.map((g) => (
                 <option key={g.jid} value={g.jid}>

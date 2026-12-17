@@ -35,6 +35,10 @@ export const DEFAULT_SETTINGS: AppSettings = {
   zoomGroupName: '',
   mrwGroupJid: '',
   mrwGroupName: '',
+  domesaGroupJid: '',
+  domesaGroupName: '',
+  tealcaGroupJid: '',
+  tealcaGroupName: '',
 };
 
 interface LocalStoreData {

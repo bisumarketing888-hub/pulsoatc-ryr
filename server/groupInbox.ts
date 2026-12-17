@@ -3,6 +3,7 @@ import path from 'node:path';
 import { analyzeShippingGuideImage } from './geminiVision.ts';
 import { storage as defaultStorage } from './storage.ts';
 import {
+  cleanTrackingNumber,
   evaluateGuideItem,
   isPermanentNoWhatsAppError,
   normalizeVenezuelanPhone,
@@ -306,11 +307,11 @@ class GroupInboxService {
   }
 
   public async simulateGroupPhotoArrival(
-    courier: 'ZOOM' | 'MRW',
+    courier: 'ZOOM' | 'MRW' | 'DOMESA' | 'TEALCA',
     groupName: string
   ): Promise<GuideItem | null> {
     const sampleFile =
-      courier === 'ZOOM'
+      courier === 'ZOOM' || courier === 'TEALCA'
         ? 'guia_zoom_caracas_1796143530638.jpg'
         : 'guia_mrw_valencia_1796143530598.jpg';
     const fullPath = path.resolve(process.cwd(), 'src', 'assets', 'images', sampleFile);
@@ -318,7 +319,14 @@ class GroupInboxService {
     const msgId = `sim-${courier}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
     return this.enqueueIncomingPhoto({
-      groupJid: courier === 'ZOOM' ? '120363000001@g.us' : '120363000002@g.us',
+      groupJid:
+        courier === 'ZOOM'
+          ? '120363000001@g.us'
+          : courier === 'MRW'
+          ? '120363000002@g.us'
+          : courier === 'DOMESA'
+          ? '120363000003@g.us'
+          : '120363000004@g.us',
       groupName,
       courierHint: courier,
       messageId: msgId,
@@ -349,18 +357,21 @@ class GroupInboxService {
           ]);
           const alreadySentSet = new Set(
             sentHistory
-              .map((r) => String(r.trackingNumber || '').replace(/\D/g, ''))
-              .filter(Boolean)
+              .map((r) => cleanTrackingNumber(r.trackingNumber || ''))
+              .filter((t) => t.length >= 6)
           );
 
+          // Compare only against active non-sent items (exclude old failed/pending-review items from causing false phone-duplicate warnings on fresh green guides)
           const evaluateCurrent = (item: GuideItem) =>
             evaluateGuideItem(item, {
               blacklist: settings.blacklistPhones,
-              batchItems: this.items.map((it) => ({
-                id: it.id,
-                trackingNumber: it.trackingNumber,
-                phoneNormalized: it.phoneNormalized || it.phoneRaw,
-              })),
+              batchItems: this.items
+                .filter((it) => it.dispatchStatus !== 'sent' && !it.needsManualReview)
+                .map((it) => ({
+                  id: it.id,
+                  trackingNumber: it.trackingNumber,
+                  phoneNormalized: it.phoneNormalized || it.phoneRaw,
+                })),
               alreadySentTrackingNumbers: alreadySentSet,
             });
 
@@ -414,10 +425,15 @@ class GroupInboxService {
                 break;
               }
 
-              // Do not waste Pass 2 on definitive duplicates already sent in history
-              const isDefinitiveDuplicate = evalRes.issues.some((iss) =>
-                iss.toLowerCase().includes('ya enviada anteriormente')
-              );
+              // Do not waste Pass 2 on definitive duplicates already sent in history or same batch
+              const isDefinitiveDuplicate = evalRes.issues.some((iss) => {
+                const lower = iss.toLowerCase();
+                return (
+                  lower.includes('ya fue enviada anteriormente') ||
+                  lower.includes('ya enviada anteriormente') ||
+                  lower.includes('guía duplicada')
+                );
+              });
               if (isDefinitiveDuplicate) {
                 break;
               }
@@ -449,9 +465,15 @@ class GroupInboxService {
                   console.log(
                     `[GroupInbox 24/7] Guía ${current.courier} ${current.trackingNumber} en Verde -> auto-encolada para envío por WhatsApp.`
                   );
+                } else if (dispatchRes.error?.toLowerCase().includes('duplicada')) {
+                  // Hard duplicate blocked at queue level: remove cleanly so it is never re-sent or shown as pending
+                  this.items = this.items.filter((i) => i.id !== current.id);
+                  console.log(
+                    `[GroupInbox 24/7] Guía duplicada ${current.courier} ${current.trackingNumber} bloqueada (no se reenvía).`
+                  );
                 } else {
                   console.warn(
-                    `[GroupInbox 24/7] Guía ${current.trackingNumber} en Verde pero no pudo auto-encolarse: ${dispatchRes.error || 'WhatsApp desconectado'}`
+                    `[GroupInbox 24/7] Guía ${current.trackingNumber} en Verde en espera de reconexión: ${dispatchRes.error || 'WhatsApp desconectado'}`
                   );
                 }
               } catch (err) {
@@ -459,19 +481,34 @@ class GroupInboxService {
               }
             }
           } else {
-            // Still Yellow or Red after 2 review passes -> Park in Manual Review for next day
+            // Still Yellow or Red after 2 review passes -> Park in Manual Review (unless it's a pure duplicate already sent)
             if (lastErr && current.analysisState !== 'done') {
               current.analysisState = 'error';
               current.analysisError = lastErr.message;
               current.status = 'red';
               current.issues = [lastErr.message];
             }
-            current.reviewAttempts = Math.max(2, attemptsDone);
-            current.needsManualReview = true;
-            current.selectedForDispatch = false;
-            console.log(
-              `[GroupInbox 24/7] Guía ${current.trackingNumber || current.fileName} quedó en ${current.status.toUpperCase()} tras ${current.reviewAttempts} revisiones -> guardada en Pendientes de Revisión Manual.`
-            );
+            const isAlreadySentDuplicate = (current.issues || []).some((iss) => {
+              const lower = iss.toLowerCase();
+              return (
+                lower.includes('ya fue enviada anteriormente') ||
+                lower.includes('ya enviada anteriormente')
+              );
+            });
+            if (isAlreadySentDuplicate) {
+              // Do not re-send and do not clutter manual review with already-sent duplicates
+              this.items = this.items.filter((i) => i.id !== current.id);
+              console.log(
+                `[GroupInbox 24/7] Guía ${current.trackingNumber} ya fue enviada anteriormente -> descartada para evitar doble envío.`
+              );
+            } else {
+              current.reviewAttempts = Math.max(2, attemptsDone);
+              current.needsManualReview = true;
+              current.selectedForDispatch = false;
+              console.log(
+                `[GroupInbox 24/7] Guía ${current.trackingNumber || current.fileName} quedó en ${current.status.toUpperCase()} tras ${current.reviewAttempts} revisiones -> guardada en Pendientes de Revisión Manual.`
+              );
+            }
           }
 
           this.bumpRevision();

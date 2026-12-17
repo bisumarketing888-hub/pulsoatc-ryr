@@ -326,6 +326,8 @@ export function PendingReviewPanel({
                         >
                           <option value="ZOOM">ZOOM</option>
                           <option value="MRW">MRW</option>
+                          <option value="DOMESA">DOMESA</option>
+                          <option value="TEALCA">TEALCA</option>
                           <option value="OTRO">OTRO</option>
                         </select>
                       </td>

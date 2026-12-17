@@ -24,10 +24,11 @@ function normalizeSinglePhoneCandidate(candidate: string): PhoneNormalizationRes
 
   let digits = input.replace(/\D/g, '');
 
-  // Strip international prefix 0058 or 58
-  if (digits.startsWith('0058')) {
+  // Strip repeated international prefixes (0058 or 58, e.g. TEALCA's "+58580412...")
+  while (digits.startsWith('0058') && digits.length >= 14) {
     digits = digits.slice(4);
-  } else if (digits.startsWith('58') && digits.length >= 12) {
+  }
+  while (digits.startsWith('58') && digits.length >= 12) {
     digits = digits.slice(2);
   }
 
@@ -168,6 +169,28 @@ export function validateTrackingNumber(
         cleaned,
         valid: false,
         error: `Guía MRW debe tener entre 11 y 15 dígitos (actual: ${cleaned.length})`,
+      };
+    }
+    return { cleaned, valid: true };
+  }
+
+  if (courier === 'DOMESA') {
+    if (!/^\d{10,14}$/.test(cleaned)) {
+      return {
+        cleaned,
+        valid: false,
+        error: `Guía Domesa debe tener entre 10 y 14 dígitos (actual: ${cleaned.length})`,
+      };
+    }
+    return { cleaned, valid: true };
+  }
+
+  if (courier === 'TEALCA') {
+    if (!/^\d{7,12}$/.test(cleaned)) {
+      return {
+        cleaned,
+        valid: false,
+        error: `Guía Tealca debe tener entre 7 y 12 dígitos (actual: ${cleaned.length})`,
       };
     }
     return { cleaned, valid: true };

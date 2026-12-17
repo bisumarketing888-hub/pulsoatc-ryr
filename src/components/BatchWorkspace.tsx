@@ -461,7 +461,7 @@ export function BatchWorkspace({
             multiple
             onChange={handleFileInput}
             className="hidden"
-            aria-label="Seleccionar fotos de guías Zoom y MRW"
+            aria-label="Seleccionar fotos de guías Zoom, MRW, Domesa y Tealca"
           />
 
           {guides.length === 0 ? (
@@ -477,7 +477,7 @@ export function BatchWorkspace({
               <h2 className="mt-3 font-display text-base font-semibold text-slate-900 dark:text-stone-100">
                 {analyzingBatch
                   ? 'Analizando guías con Gemini Vision...'
-                  : 'Arrastra hasta 100 fotos de guías Zoom y MRW'}
+                  : 'Arrastra hasta 100 fotos de guías Zoom, MRW, Domesa y Tealca'}
               </h2>
               <p className="mt-1 text-sm text-slate-600 dark:text-stone-400 max-w-xl mx-auto">
                 Gemini Vision extrae solo los datos del destinatario, normaliza teléfonos a{' '}
@@ -559,7 +559,10 @@ export function BatchWorkspace({
 
         {/* Active WhatsApp Group Auto-Capture Banner */}
         {settings.autoCaptureGroups &&
-          (settings.zoomGroupJid || settings.mrwGroupJid) && (
+          (settings.zoomGroupJid ||
+            settings.mrwGroupJid ||
+            settings.domesaGroupJid ||
+            settings.tealcaGroupJid) && (
             <div className="mt-4 pt-3.5 border-t border-slate-200 dark:border-obsidian-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
               <div className="flex items-center gap-2 text-slate-700 dark:text-stone-300 min-w-0">
                 <Radio className="w-4 h-4 text-emerald-700 dark:text-gold-400 shrink-0" />
@@ -567,7 +570,12 @@ export function BatchWorkspace({
                   <strong className="font-semibold text-emerald-800 dark:text-gold-300">
                     Escuchando grupos en vivo:
                   </strong>{' '}
-                  {[settings.zoomGroupName, settings.mrwGroupName]
+                  {[
+                    settings.zoomGroupName,
+                    settings.mrwGroupName,
+                    settings.domesaGroupName,
+                    settings.tealcaGroupName,
+                  ]
                     .filter(Boolean)
                     .join(' · ')}
                 </span>
@@ -791,7 +799,7 @@ export function BatchWorkspace({
               Aún no hay guías cargadas en este lote
             </p>
             <p className="mt-1 text-sm text-slate-500 dark:text-stone-400 max-w-md mx-auto">
-              Sube las fotos de tus guías Zoom y MRW del cierre de las 6 PM o carga las
+              Sube las fotos de tus guías Zoom, MRW, Domesa y Tealca del cierre de las 6 PM o carga las
               4 guías de ejemplo para probar la validación de semáforo y el envío.
             </p>
           </div>
@@ -1020,6 +1028,8 @@ export function BatchWorkspace({
                         >
                           <option value="ZOOM">ZOOM</option>
                           <option value="MRW">MRW</option>
+                          <option value="DOMESA">DOMESA</option>
+                          <option value="TEALCA">TEALCA</option>
                           <option value="OTRO">OTRO</option>
                         </select>
                       </td>

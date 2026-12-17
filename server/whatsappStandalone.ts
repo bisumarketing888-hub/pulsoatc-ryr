@@ -59,10 +59,15 @@ export class StandaloneWhatsAppManager implements GuiasWhatsAppAdapter {
   private processedIds = new Set<string>();
   private groupMatcher: GroupMatcher | null = null;
   private groupPhotoCallback: GroupPhotoCallback | null = null;
+  private connectedCallback: (() => void) | null = null;
 
   public onGroupPhoto(matcher: GroupMatcher, callback: GroupPhotoCallback): void {
     this.groupMatcher = matcher;
     this.groupPhotoCallback = callback;
+  }
+
+  public onConnected(callback: () => void): void {
+    this.connectedCallback = callback;
   }
 
   public hasSavedSession(): boolean {
@@ -152,6 +157,11 @@ export class StandaloneWhatsAppManager implements GuiasWhatsAppAdapter {
             updatedAt: new Date().toISOString(),
           };
           console.log(`[WhatsApp] Conectado como ${this.status.connectedPhone || 'WhatsApp'}`);
+          try {
+            this.connectedCallback?.();
+          } catch {
+            // ignore callback errors
+          }
         } else if (connection === 'close') {
           this.connecting = false;
           this.sock = null;
@@ -191,24 +201,90 @@ export class StandaloneWhatsAppManager implements GuiasWhatsAppAdapter {
         }
       });
 
+      // Helper to recursively unwrap WhatsApp message wrappers (critical for same-number linked devices via deviceSentMessage)
+      const unwrapMessageContent = (rawContent: Record<string, unknown> | null | undefined) => {
+        let cur = rawContent as Record<string, any> | null | undefined;
+        let resolvedDestJid: string | undefined;
+        for (let depth = 0; depth < 6 && cur; depth++) {
+          if (cur.deviceSentMessage?.message) {
+            if (typeof cur.deviceSentMessage.destinationJid === 'string') {
+              resolvedDestJid = cur.deviceSentMessage.destinationJid;
+            }
+            cur = cur.deviceSentMessage.message;
+            continue;
+          }
+          if (cur.ephemeralMessage?.message) {
+            cur = cur.ephemeralMessage.message;
+            continue;
+          }
+          if (cur.viewOnceMessage?.message) {
+            cur = cur.viewOnceMessage.message;
+            continue;
+          }
+          if (cur.viewOnceMessageV2?.message) {
+            cur = cur.viewOnceMessageV2.message;
+            continue;
+          }
+          if (cur.viewOnceMessageV2Extension?.message) {
+            cur = cur.viewOnceMessageV2Extension.message;
+            continue;
+          }
+          if (cur.documentWithCaptionMessage?.message) {
+            cur = cur.documentWithCaptionMessage.message;
+            continue;
+          }
+          if (cur.editedMessage?.message) {
+            cur = cur.editedMessage.message;
+            continue;
+          }
+          break;
+        }
+        return { content: cur, resolvedDestJid };
+      };
+
       sock.ev.on('messages.upsert', async ({ messages, type }) => {
+        // Process both 'notify' (incoming) and 'append' (same-number messages from other linked devices)
         if (type !== 'notify' && type !== 'append') return;
         for (const msg of messages) {
           try {
-            const remoteJid = msg.key.remoteJid || '';
-            if (!remoteJid.endsWith('@g.us')) continue;
             if (!this.groupPhotoCallback) continue;
+
+            // Ignore ancient history chunks if Baileys replays old messages on reconnect (> 15 min old on 'append')
+            if (type === 'append' && msg.messageTimestamp) {
+              const tsSec =
+                typeof msg.messageTimestamp === 'number'
+                  ? msg.messageTimestamp
+                  : Number(msg.messageTimestamp);
+              if (Number.isFinite(tsSec) && tsSec > 0) {
+                const ageSec = Math.floor(Date.now() / 1000) - tsSec;
+                if (ageSec > 15 * 60) continue;
+              }
+            }
+
+            const { content, resolvedDestJid } = unwrapMessageContent(
+              msg.message as Record<string, unknown> | undefined
+            );
+            const remoteJid =
+              (msg.key.remoteJid?.endsWith('@g.us') ? msg.key.remoteJid : undefined) ||
+              (resolvedDestJid?.endsWith('@g.us') ? resolvedDestJid : undefined) ||
+              '';
+            if (!remoteJid.endsWith('@g.us')) continue;
 
             const msgId = msg.key.id || `g_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
             if (this.processedIds.has(msgId)) continue;
 
-            const imageMsg =
-              msg.message?.imageMessage ||
-              msg.message?.ephemeralMessage?.message?.imageMessage ||
-              msg.message?.viewOnceMessage?.message?.imageMessage ||
-              msg.message?.viewOnceMessageV2?.message?.imageMessage;
+            // Support standard imageMessage AND image files sent as documentMessage (HD / WhatsApp Web / Desktop)
+            const imageMsg = content?.imageMessage;
+            const docMsg =
+              !imageMsg &&
+              content?.documentMessage &&
+              typeof content.documentMessage.mimetype === 'string' &&
+              content.documentMessage.mimetype.toLowerCase().startsWith('image/')
+                ? content.documentMessage
+                : null;
 
-            if (!imageMsg) continue;
+            const mediaPayload = imageMsg || docMsg;
+            if (!mediaPayload) continue;
 
             if (this.groupMatcher) {
               const ok = await this.groupMatcher(remoteJid);
@@ -216,13 +292,19 @@ export class StandaloneWhatsAppManager implements GuiasWhatsAppAdapter {
             }
 
             this.processedIds.add(msgId);
-            if (this.processedIds.size > 400) {
+            if (this.processedIds.size > 600) {
               const oldest = this.processedIds.values().next().value;
               if (oldest) this.processedIds.delete(oldest);
             }
 
+            // Pass normalized message with unwrapped content so downloadMediaMessage works reliably even on deviceSentMessage
+            const normalizedMsg =
+              content && content !== msg.message
+                ? { ...msg, message: content }
+                : msg;
+
             const downloaded = await downloadMediaMessage(
-              msg,
+              normalizedMsg,
               'buffer',
               {},
               { logger: this.logger, reuploadRequest: sock.updateMediaMessage }
@@ -241,10 +323,10 @@ export class StandaloneWhatsAppManager implements GuiasWhatsAppAdapter {
               messageId: msgId,
               groupJid: remoteJid,
               groupName,
-              senderName: (msg.pushName || 'Equipo').trim(),
-              caption: (imageMsg.caption || '').trim(),
+              senderName: (msg.pushName || (msg.key.fromMe ? 'Mismo número (Equipo)' : 'Equipo')).trim(),
+              caption: (mediaPayload.caption || '').trim(),
               imageBuffer: downloaded,
-              mimeType: imageMsg.mimetype || 'image/jpeg',
+              mimeType: mediaPayload.mimetype || 'image/jpeg',
             });
           } catch (err) {
             console.warn('[WhatsApp] Error procesando foto de grupo:', err);

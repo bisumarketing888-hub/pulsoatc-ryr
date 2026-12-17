@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {
   calculateAntiBanDelayMs,
+  cleanTrackingNumber,
   renderMessageTemplate,
 } from '../src/lib/guideValidation.ts';
 import type {
@@ -37,6 +38,11 @@ export interface DispatchQueueDeps {
     getSettings: () => Promise<AppSettings>;
     saveHistoryRecord: (record: DispatchHistoryRecord) => Promise<void>;
     getHistoryById: (id: string) => Promise<DispatchHistoryRecord | null>;
+    listHistory?: (filters?: {
+      dateKey?: string;
+      courier?: string;
+      status?: string;
+    }) => Promise<DispatchHistoryRecord[]>;
   };
   whatsappManager: {
     getState: () => Promise<WhatsAppState>;
@@ -62,11 +68,20 @@ export interface DispatchQueueDeps {
 }
 
 function todayDateKey(): string {
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, '0');
-  const d = String(now.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Caracas',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+  } catch {
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = String(now.getMonth() + 1).padStart(2, '0');
+    const d = String(now.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
 }
 
 async function resolveImageBuffer(
@@ -138,11 +153,32 @@ export class DispatchQueueService {
   private sleepAbort: (() => void) | null = null;
   private pendingQueue: DispatchBatchEntry[] = [];
   private knownEntryIds = new Set<string>();
+  private activeTrackingKeys = new Set<string>();
   private activeWorker: Promise<void> | null = null;
 
   constructor(deps: DispatchQueueDeps) {
     this.deps = deps;
     this.orderAdapter = deps.orderAdapter ?? noopOrderAdapter;
+  }
+
+  private getTrackingKey(entry: Pick<DispatchBatchEntry, 'trackingNumber'>): string {
+    const cleaned = cleanTrackingNumber(entry.trackingNumber || '');
+    return cleaned.length >= 6 ? cleaned : '';
+  }
+
+  private async loadSentTrackingSet(): Promise<Set<string>> {
+    const sentSet = new Set<string>();
+    if (!this.deps.storage.listHistory) return sentSet;
+    try {
+      const sentRecords = await this.deps.storage.listHistory({ status: 'sent' });
+      for (const r of sentRecords) {
+        const key = cleanTrackingNumber(r.trackingNumber || '');
+        if (key.length >= 6) sentSet.add(key);
+      }
+    } catch {
+      // non-fatal
+    }
+    return sentSet;
   }
 
   public getProgress(): DispatchJobProgress {
@@ -157,6 +193,7 @@ export class DispatchQueueService {
     this.cancelRequested = true;
     this.pendingQueue = [];
     this.knownEntryIds.clear();
+    this.activeTrackingKeys.clear();
     if (this.sleepAbort) {
       const wake = this.sleepAbort;
       this.sleepAbort = null;
@@ -177,6 +214,7 @@ export class DispatchQueueService {
     this.cancelRequested = true;
     this.pendingQueue = [];
     this.knownEntryIds.clear();
+    this.activeTrackingKeys.clear();
     if (this.sleepAbort) {
       const wake = this.sleepAbort;
       this.sleepAbort = null;
@@ -210,11 +248,34 @@ export class DispatchQueueService {
       };
     }
 
+    const sentSet = await this.loadSentTrackingSet();
+    const seenInThisBatch = new Set<string>();
+    const filteredEntries = entries.filter((entry) => {
+      const tKey = this.getTrackingKey(entry);
+      if (!tKey) return true;
+      if (sentSet.has(tKey) || this.activeTrackingKeys.has(tKey) || seenInThisBatch.has(tKey)) {
+        console.log(`[DispatchQueue] Guía duplicada omitida del lote: ${entry.courier} ${entry.trackingNumber}`);
+        return false;
+      }
+      seenInThisBatch.add(tKey);
+      return true;
+    });
+
+    if (filteredEntries.length === 0) {
+      return {
+        started: false,
+        error: 'Todas las guías seleccionadas ya fueron enviadas anteriormente (duplicadas bloqueadas).',
+        progress: this.getProgress(),
+      };
+    }
+
     if (this.progress.state === 'running' && this.activeWorker) {
       let addedCount = 0;
-      for (const entry of entries) {
+      for (const entry of filteredEntries) {
         if (!this.knownEntryIds.has(entry.id)) {
+          const tKey = this.getTrackingKey(entry);
           this.knownEntryIds.add(entry.id);
+          if (tKey) this.activeTrackingKeys.add(tKey);
           this.pendingQueue.push(entry);
           this.progress.total += 1;
           addedCount += 1;
@@ -230,13 +291,16 @@ export class DispatchQueueService {
     this.runToken += 1;
     const myToken = this.runToken;
     this.cancelRequested = false;
-    this.knownEntryIds = new Set(entries.map((e) => e.id));
-    this.pendingQueue = [...entries];
+    this.knownEntryIds = new Set(filteredEntries.map((e) => e.id));
+    this.activeTrackingKeys = new Set(
+      filteredEntries.map((e) => this.getTrackingKey(e)).filter(Boolean)
+    );
+    this.pendingQueue = [...filteredEntries];
 
     this.progress = {
       jobId: crypto.randomUUID(),
       state: 'running',
-      total: entries.length,
+      total: filteredEntries.length,
       processed: 0,
       sent: 0,
       failed: 0,
@@ -258,7 +322,7 @@ export class DispatchQueueService {
 
     return {
       started: true,
-      appended: entries.length,
+      appended: filteredEntries.length,
       progress: this.getProgress(),
     };
   }
@@ -277,11 +341,31 @@ export class DispatchQueueService {
       };
     }
 
+    const tKey = this.getTrackingKey(entry);
+    if (tKey) {
+      if (this.activeTrackingKeys.has(tKey)) {
+        return {
+          enqueued: false,
+          error: 'Guía duplicada bloqueada (ya está en cola de envío).',
+          progress: this.getProgress(),
+        };
+      }
+      const sentSet = await this.loadSentTrackingSet();
+      if (sentSet.has(tKey)) {
+        return {
+          enqueued: false,
+          error: 'Guía duplicada bloqueada (ya fue enviada anteriormente).',
+          progress: this.getProgress(),
+        };
+      }
+    }
+
     if (this.progress.state === 'running') {
       if (this.knownEntryIds.has(entry.id)) {
         return { enqueued: true, progress: this.getProgress() };
       }
       this.knownEntryIds.add(entry.id);
+      if (tKey) this.activeTrackingKeys.add(tKey);
       this.pendingQueue.push(entry);
       this.progress.total += 1;
       return { enqueued: true, progress: this.getProgress() };
@@ -291,6 +375,7 @@ export class DispatchQueueService {
     const myToken = this.runToken;
     this.cancelRequested = false;
     this.knownEntryIds = new Set([entry.id]);
+    this.activeTrackingKeys = new Set(tKey ? [tKey] : []);
     this.pendingQueue = [entry];
     this.progress = {
       jobId: crypto.randomUUID(),
@@ -328,12 +413,18 @@ export class DispatchQueueService {
         if (isStale()) break;
 
         const entry = this.pendingQueue.shift()!;
+        const tKey = this.getTrackingKey(entry);
         const fullName = `${entry.firstName} ${entry.lastName}`.trim();
         this.progress.currentRecipient = fullName || entry.phoneNormalized;
         this.progress.currentTracking = entry.trackingNumber;
         this.progress.nextSendInSeconds = 0;
 
-        const result = await this.dispatchSingle(entry, settings, 0);
+        let result: DispatchHistoryRecord;
+        try {
+          result = await this.dispatchSingle(entry, settings, 0);
+        } finally {
+          if (tKey) this.activeTrackingKeys.delete(tKey);
+        }
         try {
           this.deps.onItemDispatched?.(entry, result);
         } catch {
@@ -440,6 +531,34 @@ export class DispatchQueueService {
     });
 
     const recordId = existingId || crypto.randomUUID();
+
+    // Final hard anti-duplicate guard right before touching WhatsApp (bypassed only on manual retry of a failed record)
+    if (!existingId) {
+      const tKey = this.getTrackingKey(entry);
+      if (tKey) {
+        const sentSet = await this.loadSentTrackingSet();
+        if (sentSet.has(tKey)) {
+          return {
+            id: recordId,
+            dispatchedAt: new Date().toISOString(),
+            dateKey: todayDateKey(),
+            firstName: entry.firstName,
+            lastName: entry.lastName,
+            phoneNormalized: entry.phoneNormalized,
+            courier: entry.courier,
+            trackingNumber: entry.trackingNumber,
+            destination: entry.destination,
+            messageSent,
+            status: 'failed',
+            errorMessage: 'Guía duplicada bloqueada: ya fue enviada anteriormente.',
+            waVerified: true,
+            retryCount,
+            simulated: false,
+          };
+        }
+      }
+    }
+
     const check = await this.deps.whatsappManager.checkNumberExists(
       entry.phoneNormalized
     );

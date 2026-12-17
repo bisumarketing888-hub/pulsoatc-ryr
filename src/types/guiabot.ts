@@ -1,4 +1,4 @@
-export type CourierType = 'ZOOM' | 'MRW' | 'OTRO';
+export type CourierType = 'ZOOM' | 'MRW' | 'DOMESA' | 'TEALCA' | 'OTRO';
 
 export type TrafficLightStatus = 'green' | 'yellow' | 'red';
 
@@ -105,6 +105,10 @@ export interface AppSettings {
   zoomGroupName?: string;
   mrwGroupJid?: string;
   mrwGroupName?: string;
+  domesaGroupJid?: string;
+  domesaGroupName?: string;
+  tealcaGroupJid?: string;
+  tealcaGroupName?: string;
 }
 
 export interface DispatchHistoryRecord {

@@ -165,7 +165,7 @@ export default function App() {
               />
               <div>
                 <h1 className="text-base font-bold text-slate-900">PulsoATC</h1>
-                <p className="text-xs text-slate-500">Despacho de Guías · Zoom y MRW</p>
+                <p className="text-xs text-slate-500">Despacho de Guías · Zoom, MRW, Domesa y Tealca</p>
               </div>
             </div>
 
@@ -223,7 +223,7 @@ export default function App() {
         <div className="flex items-center gap-2 text-sm">
           <span className="text-slate-400 font-medium">PulsoATC</span>
           <span className="text-slate-300">/</span>
-          <span className="font-bold text-slate-900">Despacho de Guías · Zoom y MRW</span>
+          <span className="font-bold text-slate-900">Despacho de Guías · Zoom, MRW, Domesa y Tealca</span>
         </div>
 
         <div className="flex items-center gap-2">

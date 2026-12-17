@@ -260,6 +260,8 @@ export function ImagePreviewModal({
                 >
                   <option value="ZOOM">Zoom</option>
                   <option value="MRW">MRW</option>
+                  <option value="DOMESA">Domesa</option>
+                  <option value="TEALCA">Tealca</option>
                   <option value="OTRO">Otro</option>
                 </select>
               </div>
@@ -268,7 +270,15 @@ export function ImagePreviewModal({
                   htmlFor="modal-tracking"
                   className="block text-xs font-medium text-slate-700 mb-1"
                 >
-                  Nº de Guía ({guide.courier === 'ZOOM' ? '10 dígitos' : '11–15 dígitos'})
+                  Nº de Guía (
+                  {guide.courier === 'ZOOM'
+                    ? '10 dígitos'
+                    : guide.courier === 'DOMESA'
+                    ? '10–14 dígitos'
+                    : guide.courier === 'TEALCA'
+                    ? '7–12 dígitos'
+                    : '11–15 dígitos'}
+                  )
                 </label>
                 <input
                   id="modal-tracking"

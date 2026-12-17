@@ -209,7 +209,7 @@ async function callVisionModel(
             },
           },
           {
-            text: 'Extrae SOLO los datos del DESTINATARIO de esta guía (MRW digital o foto ZOOM, incluso si la foto está rotada 90°, 180° o 270°) y responde únicamente en JSON.',
+            text: 'Extrae SOLO los datos del DESTINATARIO (cliente) de esta guía venezolana (ZOOM, MRW, DOMESA o TEALCA, incluso si la foto está rotada 90°, 180° o 270°) y responde únicamente en JSON.',
           },
         ],
       },
@@ -240,11 +240,11 @@ async function callVisionModel(
             },
             courier: {
               type: Type.STRING,
-              description: 'ZOOM, MRW u OTRO',
+              description: 'ZOOM, MRW, DOMESA, TEALCA u OTRO',
             },
             trackingNumber: {
               type: Type.STRING,
-              description: 'Solo dígitos (10 Zoom, 11-15 MRW).',
+              description: 'Solo dígitos sin puntos ni guiones (10 Zoom, 11-15 MRW, 12 Domesa, 8-12 Tealca).',
             },
             destination: {
               type: Type.STRING,
@@ -284,13 +284,15 @@ export async function analyzeShippingGuideImage(
   const blacklistText =
     blacklistPhones.length > 0 ? blacklistPhones.join(', ') : 'Ninguno';
 
-  // Ultra-compact prompt tuned for digital MRW PDFs/screenshots and photographed ZOOM thermal labels (including rotated photos)
-  const systemInstruction = `OCR preciso para guías Venezuela (MRW digital y foto ZOOM). La foto puede estar rotada 90°, 180° o 270° o ligeramente inclinada: oriéntala mentalmente antes de leer. Lee SOLO la zona del DESTINATARIO; ignora QR, barras, precios y remitente.
-- MRW (guía digital): trackingNumber = 11-15 dígitos bajo "TRACKING". Ignora "REMITENTE:". En "DEST:" toma nombre/apellido (sin cédula V-/E-/J-), "TLF:" a la derecha y ciudad/estado breve en "DIR:" o "DESTINO:".
-- ZOOM (etiqueta física): trackingNumber = 10 dígitos al lado de "ZOOM". Ignora "Remitente:" y "Origen:". En "Destinatario:" toma nombre/apellido UNA vez (suele repetirse con guion). En "Destino:" busca "(Telf. ...)" — si imprime el número dos veces con "/" (ej. 04246688686/4246688686), transcribe ambos tal cual con la "/" para verificación cruzada.
+  // Prompt tuned for all 4 Venezuelan couriers: ZOOM, MRW, DOMESA, and TEALCA (digital portals & physical labels, including rotated photos)
+  const systemInstruction = `OCR preciso para guías Venezuela (ZOOM, MRW, DOMESA y TEALCA). La foto puede estar rotada 90°, 180° o 270° o inclinada: oriéntala mentalmente antes de leer. Lee SOLO los datos del CLIENTE destinatario; ignora QR, barras, precios y datos de la tienda remitente (BISUTERIA RYR / R Y R, RIF J-402344880).
+- ZOOM (etiqueta física): trackingNumber = 10 dígitos al lado de "ZOOM". Ignora "Remitente:" y "Origen:". En "Destinatario:" toma nombre/apellido UNA vez (suele repetirse o tener RIF/teléfono entre paréntesis). Busca "(Tel. ...)" o "(Telf. ...)" — si imprime dos números separados por "/", transcribe ambos con la "/" para verificación cruzada. Destino = ciudad/agencia o dirección breve.
+- MRW (guía digital o captura "Información de tu Envío"): trackingNumber = 11-15 dígitos bajo "TRACKING" o "Número de envío:". Ignora "Remitente:" y "Teléfono remitente:". Toma "Destinatario:" (sin cédula V-/E-/J-), "Teléfono destinatario:" (o "TLF:") y ciudad/agencia en "Agencia destino:" / "Estado destino:" / "DESTINO:".
+- DOMESA ("DOMESA / Documentos Mercantiles / GUIA DE PORTE"): trackingNumber = 12 dígitos debajo del código de barras SIN puntos (ej. "511.360.000.401" -> "511360000401"). Destino = ciudad/estado bajo "Destino:" (ej. "Sabana de Mendoza - Trujillo"). REGLA CRÍTICA EN DOMESA: a veces la agencia imprime invertidos Remitente y Destinatario; si en el bloque "Destinatario:" aparece la tienda (BISUTERIA RYR / R Y R, RIF J-402344880 o un teléfono de la lista negra), entonces el CLIENTE real está en el bloque "Remitente:" — extrae nombre, cédula y teléfono del cliente desde "Remitente:" manteniendo el "Destino:" de envío.
+- TEALCA (logo águila azul TEALCA): trackingNumber = 8-12 dígitos junto a "Número de guía:" (ej. "85321983"). Ignora el bloque "Remitente:" (BISUTERIA R Y R). Toma "Destinatario:", "Identificación:", "Teléfono:" (puede venir con prefijo repetido como "+58580412...", extrae el móvil limpio "+58412...") y destino en "Retiro por tienda:" (ej. "2706B - Juan Griego").
 - SEGURIDAD CRÍTICA: NUNCA adivines dígitos borrosos del teléfono. Si algún dígito del teléfono es pequeño, borroso o dudoso (ej. 6/8/9/3/5), asigna confidence <= 0.72 para que pase a revisión manual.
-- LISTA NEGRA (remitente, NUNCA usar): ${blacklistText}. Si solo aparece ese número, phoneRaw="" y confidence=0.2.
-- Móviles VE válidos: 0412, 0422, 0414, 0424, 0416, 0426 (11 dígitos con 0 inicial, o 10 dígitos tras +58; NUNCA pongas +580...). trackingNumber solo dígitos.`;
+- LISTA NEGRA (teléfonos de la tienda remitente, NUNCA usar como destinatario): ${blacklistText}. Si el único teléfono del cliente coincide con la lista negra, phoneRaw="" y confidence=0.2.
+- Móviles VE válidos: 0412, 0422, 0414, 0424, 0416, 0426 (11 dígitos con 0 inicial, o 10 dígitos tras +58; NUNCA pongas +580... ni +5858...). trackingNumber solo dígitos sin puntos ni guiones.`;
 
   // Resilient 4-model failover chain starting with full flagship gemini-3.5-flash (2.0s, superior OCR on rotated/thermal labels)
   // across independent Gemini serving pools so any 503/500/timeout/JSON glitch automatically fails over cleanly.
@@ -359,13 +361,19 @@ export async function analyzeShippingGuideImage(
     ? 'ZOOM'
     : rawCourier.includes('MRW')
     ? 'MRW'
+    : rawCourier.includes('DOMESA')
+    ? 'DOMESA'
+    : rawCourier.includes('TEALCA')
+    ? 'TEALCA'
     : 'OTRO';
 
   const cleanedTracking = cleanTrackingNumber(String(parsed.trackingNumber || ''));
-  // Auto-infer courier if digits clearly match Zoom (10 digits) or MRW (14-15 digits)
+  // Auto-infer courier if digits clearly match Zoom (10 digits), MRW (13-15 digits), Domesa (12 digits), or Tealca (8 digits)
   if (courier === 'OTRO') {
     if (/^\d{10}$/.test(cleanedTracking)) courier = 'ZOOM';
     else if (/^\d{13,15}$/.test(cleanedTracking)) courier = 'MRW';
+    else if (/^\d{12}$/.test(cleanedTracking)) courier = 'DOMESA';
+    else if (/^\d{8}$/.test(cleanedTracking)) courier = 'TEALCA';
   }
 
   const phoneRaw = String(parsed.phoneRaw || '').trim();
