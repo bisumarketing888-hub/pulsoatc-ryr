@@ -117,13 +117,17 @@ function getHistoryRetentionDays(): number {
 }
 
 function buildSupabaseHeaders(apiKey: string, extra?: Record<string, string>): Record<string, string> {
-  return {
+  const isOpaqueKey = apiKey.startsWith('sb_secret_') || apiKey.startsWith('sb_publishable_');
+  const headers: Record<string, string> = {
     Accept: 'application/json',
     'Content-Type': 'application/json',
     apikey: apiKey,
-    Authorization: `Bearer ${apiKey}`,
     ...extra,
   };
+  if (!isOpaqueKey) {
+    headers.Authorization = `Bearer ${apiKey}`;
+  }
+  return headers;
 }
 
 class GuiasSupabaseStorage implements GuiasStorageAdapter {
