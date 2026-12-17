@@ -3,6 +3,7 @@ import makeWASocket, {
   Browsers,
   DisconnectReason,
   downloadMediaMessage,
+  extractMessageContent,
   fetchLatestBaileysVersion,
   type WASocket,
 } from '@whiskeysockets/baileys';
@@ -310,16 +311,20 @@ export class StandaloneWhatsAppManager implements GuiasWhatsAppAdapter {
         }
       });
 
-      // Helper to recursively unwrap WhatsApp message wrappers (critical for same-number linked devices via deviceSentMessage)
+      // Helper to recursively unwrap ALL WhatsApp message wrappers (including deviceSentMessage for same-number linked devices & associatedChildMessage for multi-photo albums)
       const unwrapMessageContent = (rawContent: Record<string, unknown> | null | undefined) => {
         let cur = rawContent as Record<string, any> | null | undefined;
         let resolvedDestJid: string | undefined;
-        for (let depth = 0; depth < 6 && cur; depth++) {
+        for (let depth = 0; depth < 8 && cur; depth++) {
           if (cur.deviceSentMessage?.message) {
             if (typeof cur.deviceSentMessage.destinationJid === 'string') {
               resolvedDestJid = cur.deviceSentMessage.destinationJid;
             }
             cur = cur.deviceSentMessage.message;
+            continue;
+          }
+          if (cur.associatedChildMessage?.message) {
+            cur = cur.associatedChildMessage.message;
             continue;
           }
           if (cur.ephemeralMessage?.message) {
@@ -346,27 +351,45 @@ export class StandaloneWhatsAppManager implements GuiasWhatsAppAdapter {
             cur = cur.editedMessage.message;
             continue;
           }
+          if (cur.groupStatusMessage?.message) {
+            cur = cur.groupStatusMessage.message;
+            continue;
+          }
+          if (cur.groupStatusMessageV2?.message) {
+            cur = cur.groupStatusMessageV2.message;
+            continue;
+          }
+          const extracted = extractMessageContent(cur as any) as Record<string, any> | undefined;
+          if (extracted && extracted !== cur) {
+            cur = extracted;
+            continue;
+          }
           break;
         }
         return { content: cur, resolvedDestJid };
       };
 
       sock.ev.on('messages.upsert', async ({ messages, type }) => {
-        // Process both 'notify' (incoming) and 'append' (same-number messages from other linked devices)
+        if (this.sock !== sock) return;
+        // Process both 'notify' (incoming) and 'append' (same-number messages from phone/WhatsApp Web/other linked devices)
         if (type !== 'notify' && type !== 'append') return;
         for (const msg of messages) {
           try {
             if (!this.groupPhotoCallback) continue;
 
-            // Ignore ancient history chunks if Baileys replays old messages on reconnect (> 15 min old on 'append')
+            // Safely parse timestamp (handles both number and protobufjs Long objects)
             if (type === 'append' && msg.messageTimestamp) {
+              const rawTs = msg.messageTimestamp as unknown;
               const tsSec =
-                typeof msg.messageTimestamp === 'number'
-                  ? msg.messageTimestamp
-                  : Number(msg.messageTimestamp);
+                typeof rawTs === 'number'
+                  ? rawTs
+                  : typeof rawTs === 'object' && rawTs !== null && 'low' in rawTs
+                  ? Number((rawTs as { low: number }).low)
+                  : Number(rawTs);
               if (Number.isFinite(tsSec) && tsSec > 0) {
                 const ageSec = Math.floor(Date.now() / 1000) - tsSec;
-                if (ageSec > 15 * 60) continue;
+                // Only ignore ancient history replays (> 30 min old) on reconnect; never drop fresh messages
+                if (ageSec > 30 * 60) continue;
               }
             }
 
@@ -397,7 +420,12 @@ export class StandaloneWhatsAppManager implements GuiasWhatsAppAdapter {
 
             if (this.groupMatcher) {
               const ok = await this.groupMatcher(remoteJid);
-              if (!ok) continue;
+              if (!ok) {
+                console.log(
+                  `[WhatsApp Grupo] Foto ignorada (grupo no configurado o autoCaptureGroups apagado): jid=${remoteJid} fromMe=${Boolean(msg.key.fromMe)} type=${type}`
+                );
+                continue;
+              }
             }
 
             this.processedIds.add(msgId);
@@ -406,7 +434,7 @@ export class StandaloneWhatsAppManager implements GuiasWhatsAppAdapter {
               if (oldest) this.processedIds.delete(oldest);
             }
 
-            // Pass normalized message with unwrapped content so downloadMediaMessage works reliably even on deviceSentMessage
+            // Pass normalized message with unwrapped content so downloadMediaMessage works reliably on deviceSentMessage & albums
             const normalizedMsg =
               content && content !== msg.message
                 ? { ...msg, message: content }
@@ -418,7 +446,10 @@ export class StandaloneWhatsAppManager implements GuiasWhatsAppAdapter {
               {},
               { logger: this.logger, reuploadRequest: sock.updateMediaMessage }
             );
-            if (!Buffer.isBuffer(downloaded) || downloaded.length === 0) continue;
+            if (!Buffer.isBuffer(downloaded) || downloaded.length === 0) {
+              console.warn(`[WhatsApp Grupo] No se pudo descargar imagen msgId=${msgId} jid=${remoteJid}`);
+              continue;
+            }
 
             let groupName = remoteJid;
             try {
@@ -427,6 +458,10 @@ export class StandaloneWhatsAppManager implements GuiasWhatsAppAdapter {
             } catch {
               // fallback
             }
+
+            console.log(
+              `[WhatsApp Grupo] Foto capturada: grupo="${groupName}" (${remoteJid}) fromMe=${Boolean(msg.key.fromMe)} type=${type} bytes=${downloaded.length}`
+            );
 
             await this.groupPhotoCallback({
               messageId: msgId,
