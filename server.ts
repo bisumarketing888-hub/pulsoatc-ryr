@@ -155,8 +155,10 @@ async function startServer() {
       ok: true,
       service: 'PulsoATC Despacho de Guías (Standalone)',
       whatsappStatus: waState.status,
+      whatsappLastError: waState.lastError,
       hasGeminiKey: Boolean(process.env.GEMINI_API_KEY?.trim()),
       storage: storage.getBackendName(),
+      supabaseError: storage.getLastSupabaseError(),
     });
   });
 

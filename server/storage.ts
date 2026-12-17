@@ -120,15 +120,18 @@ function getHistoryRetentionDays(): number {
   return Math.max(7, Math.min(365, Math.round(raw)));
 }
 
-function buildSupabaseHeaders(apiKey: string, extra?: Record<string, string>): Record<string, string> {
-  const isOpaqueKey = apiKey.startsWith('sb_secret_') || apiKey.startsWith('sb_publishable_');
+function buildSupabaseHeaders(
+  apiKey: string,
+  extra?: Record<string, string>,
+  includeBearer = true
+): Record<string, string> {
   const headers: Record<string, string> = {
     Accept: 'application/json',
     'Content-Type': 'application/json',
     apikey: apiKey,
     ...extra,
   };
-  if (!isOpaqueKey) {
+  if (includeBearer) {
     headers.Authorization = `Bearer ${apiKey}`;
   }
   return headers;
@@ -138,11 +141,17 @@ class GuiasSupabaseStorage implements GuiasStorageAdapter {
   private backend: 'supabase' | 'local-json' = 'local-json';
   private supabaseCfg: { origin: string; apiKey: string; dedicated: boolean } | null = null;
   private supabaseReady = false;
+  private useBearerHeader = true;
+  private lastSupabaseError: string | null = null;
   private lastSupabaseProbeAt = 0;
   private lastPruneAt = 0;
   private localCache: LocalStoreData | null = null;
   private writeChain: Promise<void> = Promise.resolve();
   private initPromise: Promise<void> | null = null;
+
+  public getLastSupabaseError(): string | null {
+    return this.lastSupabaseError;
+  }
 
   public async init(): Promise<void> {
     if (!this.initPromise) {
@@ -158,16 +167,17 @@ class GuiasSupabaseStorage implements GuiasStorageAdapter {
       if (ok) {
         this.supabaseReady = true;
         this.backend = 'supabase';
+        this.lastSupabaseError = null;
         console.log(
           `[GuiasStorage] Conectado a Supabase ${
             this.supabaseCfg.dedicated ? '(proyecto dedicado GUIAS_SUPABASE_URL)' : '(compartido)'
-          } (guiabot_kv / guiabot_history).`
+          } (guiabot_kv / guiabot_history, bearer=${this.useBearerHeader}).`
         );
         void this.pruneOldHistoryIfNeeded();
         return;
       }
-      console.log(
-        '[GuiasStorage] Tablas guiabot_kv / guiabot_history aún no existen en Supabase; usando almacenamiento local-json con detección automática de Supabase.'
+      console.warn(
+        `[GuiasStorage] No se pudo conectar a Supabase (${this.lastSupabaseError || 'error desconocido'}); usando almacenamiento local-json con reintento automático cada 15s.`
       );
     }
 
@@ -192,7 +202,7 @@ class GuiasSupabaseStorage implements GuiasStorageAdapter {
           `${this.supabaseCfg.origin}/rest/v1/guiabot_history?dispatched_at=lt.${encodeURIComponent(cutoffIso)}`,
           {
             method: 'DELETE',
-            headers: buildSupabaseHeaders(this.supabaseCfg.apiKey),
+            headers: buildSupabaseHeaders(this.supabaseCfg.apiKey, undefined, this.useBearerHeader),
           }
         );
       } catch {
@@ -215,39 +225,57 @@ class GuiasSupabaseStorage implements GuiasStorageAdapter {
     const cfg = this.supabaseCfg;
     if (!cfg) return false;
     this.lastSupabaseProbeAt = Date.now();
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
-    try {
-      const [kvRes, histRes] = await Promise.all([
-        fetch(`${cfg.origin}/rest/v1/guiabot_kv?select=key&limit=1`, {
-          headers: buildSupabaseHeaders(cfg.apiKey),
-          signal: controller.signal,
-        }),
-        fetch(`${cfg.origin}/rest/v1/guiabot_history?select=id&limit=1`, {
-          headers: buildSupabaseHeaders(cfg.apiKey),
-          signal: controller.signal,
-        }),
-      ]);
-      return kvRes.ok && histRes.ok;
-    } catch {
-      return false;
-    } finally {
-      clearTimeout(timer);
+
+    const isOpaqueKey =
+      cfg.apiKey.startsWith('sb_secret_') || cfg.apiKey.startsWith('sb_publishable_');
+    // Try preferred header mode first, then fallback to the alternate mode automatically
+    const modesToTry = isOpaqueKey ? [false, true] : [true, false];
+
+    for (const includeBearer of modesToTry) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      try {
+        const [kvRes, histRes] = await Promise.all([
+          fetch(`${cfg.origin}/rest/v1/guiabot_kv?select=key&limit=1`, {
+            headers: buildSupabaseHeaders(cfg.apiKey, undefined, includeBearer),
+            signal: controller.signal,
+          }),
+          fetch(`${cfg.origin}/rest/v1/guiabot_history?select=id&limit=1`, {
+            headers: buildSupabaseHeaders(cfg.apiKey, undefined, includeBearer),
+            signal: controller.signal,
+          }),
+        ]);
+        if (kvRes.ok && histRes.ok) {
+          this.useBearerHeader = includeBearer;
+          this.lastSupabaseError = null;
+          return true;
+        }
+        const kvErr = kvRes.ok ? '' : await kvRes.text().catch(() => '');
+        const histErr = histRes.ok ? '' : await histRes.text().catch(() => '');
+        this.lastSupabaseError = `kv=${kvRes.status} hist=${histRes.status} (bearer=${includeBearer}) ${(kvErr || histErr).slice(0, 160)}`;
+      } catch (err) {
+        this.lastSupabaseError =
+          err instanceof Error ? err.message : 'Error de red conectando a Supabase';
+      } finally {
+        clearTimeout(timer);
+      }
     }
+    return false;
   }
 
   private async ensureSupabaseIfAvailable(): Promise<boolean> {
     await this.init();
     if (this.supabaseReady && this.supabaseCfg) return true;
-    // Periodically re-probe every 2 minutes in case user creates tables in Supabase without restarting
+    // Re-probe every 15 seconds if Supabase wasn't ready on boot
     if (
       this.supabaseCfg &&
-      Date.now() - this.lastSupabaseProbeAt > 120_000
+      Date.now() - this.lastSupabaseProbeAt > 15_000
     ) {
       const ok = await this.probeSupabaseTables();
       if (ok) {
         this.supabaseReady = true;
         this.backend = 'supabase';
+        this.lastSupabaseError = null;
         console.log('[GuiasStorage] Tablas de Supabase detectadas; sincronización Supabase activada.');
         return true;
       }
@@ -309,7 +337,7 @@ class GuiasSupabaseStorage implements GuiasStorageAdapter {
       try {
         const res = await fetch(
           `${cfg.origin}/rest/v1/guiabot_kv?key=eq.${encodeURIComponent(key)}&select=value&limit=1`,
-          { headers: buildSupabaseHeaders(cfg.apiKey) }
+          { headers: buildSupabaseHeaders(cfg.apiKey, undefined, this.useBearerHeader) }
         );
         if (res.ok) {
           const rows = (await res.json()) as Array<{ value?: string }>;
@@ -329,9 +357,13 @@ class GuiasSupabaseStorage implements GuiasStorageAdapter {
       try {
         const res = await fetch(`${cfg.origin}/rest/v1/guiabot_kv?on_conflict=key`, {
           method: 'POST',
-          headers: buildSupabaseHeaders(cfg.apiKey, {
-            Prefer: 'resolution=merge-duplicates,return=minimal',
-          }),
+          headers: buildSupabaseHeaders(
+            cfg.apiKey,
+            {
+              Prefer: 'resolution=merge-duplicates,return=minimal',
+            },
+            this.useBearerHeader
+          ),
           body: JSON.stringify({
             key,
             value,
@@ -361,7 +393,7 @@ class GuiasSupabaseStorage implements GuiasStorageAdapter {
           `${cfg.origin}/rest/v1/guiabot_kv?key=eq.${encodeURIComponent(key)}`,
           {
             method: 'DELETE',
-            headers: buildSupabaseHeaders(cfg.apiKey),
+            headers: buildSupabaseHeaders(cfg.apiKey, undefined, this.useBearerHeader),
           }
         );
       } catch {
@@ -445,9 +477,13 @@ class GuiasSupabaseStorage implements GuiasStorageAdapter {
       try {
         const res = await fetch(`${cfg.origin}/rest/v1/guiabot_history?on_conflict=id`, {
           method: 'POST',
-          headers: buildSupabaseHeaders(cfg.apiKey, {
-            Prefer: 'resolution=merge-duplicates,return=minimal',
-          }),
+          headers: buildSupabaseHeaders(
+            cfg.apiKey,
+            {
+              Prefer: 'resolution=merge-duplicates,return=minimal',
+            },
+            this.useBearerHeader
+          ),
           body: JSON.stringify({
             id: record.id,
             dispatched_at: record.dispatchedAt,
@@ -473,7 +509,7 @@ class GuiasSupabaseStorage implements GuiasStorageAdapter {
           }
           void fetch(`${cfg.origin}/rest/v1/guiabot_history?${dupParams.toString()}`, {
             method: 'DELETE',
-            headers: buildSupabaseHeaders(cfg.apiKey),
+            headers: buildSupabaseHeaders(cfg.apiKey, undefined, this.useBearerHeader),
           }).catch(() => {});
         }
       } catch (err) {
@@ -518,7 +554,7 @@ class GuiasSupabaseStorage implements GuiasStorageAdapter {
           params.set('status', `eq.${filters.status}`);
         }
         const res = await fetch(`${cfg.origin}/rest/v1/guiabot_history?${params.toString()}`, {
-          headers: buildSupabaseHeaders(cfg.apiKey),
+          headers: buildSupabaseHeaders(cfg.apiKey, undefined, this.useBearerHeader),
         });
         if (res.ok) {
           const rows = (await res.json()) as Array<{ payload?: DispatchHistoryRecord }>;
@@ -560,7 +596,7 @@ class GuiasSupabaseStorage implements GuiasStorageAdapter {
       try {
         const res = await fetch(
           `${cfg.origin}/rest/v1/guiabot_history?id=eq.${encodeURIComponent(id)}&select=payload&limit=1`,
-          { headers: buildSupabaseHeaders(cfg.apiKey) }
+          { headers: buildSupabaseHeaders(cfg.apiKey, undefined, this.useBearerHeader) }
         );
         if (res.ok) {
           const rows = (await res.json()) as Array<{ payload?: DispatchHistoryRecord }>;
@@ -582,7 +618,7 @@ class GuiasSupabaseStorage implements GuiasStorageAdapter {
           `${cfg.origin}/rest/v1/guiabot_history?id=eq.${encodeURIComponent(id)}`,
           {
             method: 'DELETE',
-            headers: buildSupabaseHeaders(cfg.apiKey),
+            headers: buildSupabaseHeaders(cfg.apiKey, undefined, this.useBearerHeader),
           }
         );
       } catch {
