@@ -146,8 +146,11 @@ class GuiasSupabaseStorage implements GuiasStorageAdapter {
   private lastSupabaseProbeAt = 0;
   private lastPruneAt = 0;
   private localCache: LocalStoreData | null = null;
+  private historyRamCache: DispatchHistoryRecord[] | null = null;
+  private historyHydratePromise: Promise<DispatchHistoryRecord[]> | null = null;
+  private lastHistorySyncAt = 0;
   private writeChain: Promise<void> = Promise.resolve();
-  private initPromise: Promise<void> | null = null;
+  private initPromise: Promise<void> = null as unknown as Promise<void>;
 
   public getLastSupabaseError(): string | null {
     return this.lastSupabaseError;
@@ -173,6 +176,8 @@ class GuiasSupabaseStorage implements GuiasStorageAdapter {
             this.supabaseCfg.dedicated ? '(proyecto dedicado GUIAS_SUPABASE_URL)' : '(compartido)'
           } (guiabot_kv / guiabot_history, bearer=${this.useBearerHeader}).`
         );
+        // Pre-warm RAM history cache on startup so the first History view loads in 1ms
+        void this.hydrateSupabaseHistoryCache();
         void this.pruneOldHistoryIfNeeded();
         return;
       }
@@ -276,6 +281,7 @@ class GuiasSupabaseStorage implements GuiasStorageAdapter {
         this.supabaseReady = true;
         this.backend = 'supabase';
         this.lastSupabaseError = null;
+        void this.hydrateSupabaseHistoryCache();
         console.log('[GuiasStorage] Tablas de Supabase detectadas; sincronización Supabase activada.');
         return true;
       }
@@ -468,9 +474,81 @@ class GuiasSupabaseStorage implements GuiasStorageAdapter {
     return next;
   }
 
-  public async saveHistoryRecord(record: DispatchHistoryRecord): Promise<void> {
-    const cleanedTrk = cleanTrackingNumber(record.trackingNumber || '');
+  private updateRamHistoryCache(record: DispatchHistoryRecord): void {
+    if (!this.historyRamCache) return;
     const dedupKey = buildHistoryDedupKey(record);
+    const existingSent = this.historyRamCache.find(
+      (r) => buildHistoryDedupKey(r) === dedupKey && r.status === 'sent'
+    );
+    if (existingSent && record.status !== 'sent' && existingSent.id !== record.id) {
+      return;
+    }
+    const next = this.historyRamCache.filter(
+      (r) => r.id !== record.id && buildHistoryDedupKey(r) !== dedupKey
+    );
+    next.unshift(record);
+    this.historyRamCache = next.slice(0, 1500);
+  }
+
+  private async hydrateSupabaseHistoryCache(force = false): Promise<DispatchHistoryRecord[]> {
+    if (this.historyRamCache && !force) {
+      return this.historyRamCache;
+    }
+    if (this.historyHydratePromise) {
+      return this.historyHydratePromise;
+    }
+    const cfg = this.supabaseCfg;
+    if (!cfg) return this.historyRamCache ?? [];
+
+    this.historyHydratePromise = (async () => {
+      try {
+        const params = new URLSearchParams();
+        params.set('select', 'payload');
+        params.set('order', 'dispatched_at.desc');
+        params.set('limit', '1000');
+        const res = await fetch(`${cfg.origin}/rest/v1/guiabot_history?${params.toString()}`, {
+          headers: buildSupabaseHeaders(cfg.apiKey, undefined, this.useBearerHeader),
+        });
+        if (res.ok) {
+          const rows = (await res.json()) as Array<{ payload?: DispatchHistoryRecord }>;
+          const parsed = rows
+            .map((r) => {
+              const p = r.payload;
+              if (!p || !p.id) return null;
+              // Strip any oversized base64 data URLs if present so JSON responses stay tiny and instant
+              if (p.imageUrl && p.imageUrl.startsWith('data:')) {
+                return { ...p, imageUrl: undefined };
+              }
+              return p;
+            })
+            .filter((p): p is DispatchHistoryRecord => Boolean(p));
+          const deduped = deduplicateHistoryRecords(parsed);
+          this.historyRamCache = deduped;
+          this.lastHistorySyncAt = Date.now();
+          return deduped;
+        }
+      } catch (err) {
+        console.warn('[GuiasStorage] Error hidratando caché de historial desde Supabase:', err);
+      } finally {
+        this.historyHydratePromise = null;
+      }
+      return this.historyRamCache ?? [];
+    })();
+
+    return this.historyHydratePromise;
+  }
+
+  public async saveHistoryRecord(record: DispatchHistoryRecord): Promise<void> {
+    // Ensure base64 images are never embedded inside history JSON payloads (keeps Supabase & HTTP responses ultra-fast)
+    const cleanRecord: DispatchHistoryRecord =
+      record.imageUrl && record.imageUrl.startsWith('data:')
+        ? { ...record, imageUrl: undefined }
+        : record;
+    const cleanedTrk = cleanTrackingNumber(cleanRecord.trackingNumber || '');
+    const dedupKey = buildHistoryDedupKey(cleanRecord);
+
+    // Update RAM cache immediately so UI & duplicate-blocker see it in 0ms
+    this.updateRamHistoryCache(cleanRecord);
 
     if (await this.ensureSupabaseIfAvailable()) {
       const cfg = this.supabaseCfg!;
@@ -485,26 +563,26 @@ class GuiasSupabaseStorage implements GuiasStorageAdapter {
             this.useBearerHeader
           ),
           body: JSON.stringify({
-            id: record.id,
-            dispatched_at: record.dispatchedAt,
-            date_key: record.dateKey,
-            courier: record.courier,
-            status: record.status,
-            tracking_number: record.trackingNumber,
-            payload: record,
+            id: cleanRecord.id,
+            dispatched_at: cleanRecord.dispatchedAt,
+            date_key: cleanRecord.dateKey,
+            courier: cleanRecord.courier,
+            status: cleanRecord.status,
+            tracking_number: cleanRecord.trackingNumber,
+            payload: cleanRecord,
           }),
         });
         if (!res.ok) {
           console.warn(
             `[GuiasStorage] Supabase saveHistoryRecord HTTP ${res.status}; respaldando en local-json.`
           );
-        } else if (cleanedTrk.length >= 4 && record.trackingNumber) {
+        } else if (cleanedTrk.length >= 4 && cleanRecord.trackingNumber) {
           // Clean up older duplicate failed rows for this exact courier + tracking_number so history never piles up across days
           const dupParams = new URLSearchParams();
-          dupParams.set('id', `neq.${record.id}`);
-          dupParams.set('courier', `eq.${record.courier}`);
-          dupParams.set('tracking_number', `eq.${record.trackingNumber}`);
-          if (record.status !== 'sent') {
+          dupParams.set('id', `neq.${cleanRecord.id}`);
+          dupParams.set('courier', `eq.${cleanRecord.courier}`);
+          dupParams.set('tracking_number', `eq.${cleanRecord.trackingNumber}`);
+          if (cleanRecord.status !== 'sent') {
             dupParams.set('status', 'eq.failed');
           }
           void fetch(`${cfg.origin}/rest/v1/guiabot_history?${dupParams.toString()}`, {
@@ -522,14 +600,14 @@ class GuiasSupabaseStorage implements GuiasStorageAdapter {
     const existingSent = local.history.find(
       (r) => buildHistoryDedupKey(r) === dedupKey && r.status === 'sent'
     );
-    if (existingSent && record.status !== 'sent' && existingSent.id !== record.id) {
+    if (existingSent && cleanRecord.status !== 'sent' && existingSent.id !== cleanRecord.id) {
       await this.flushLocal();
       return;
     }
     local.history = local.history.filter(
-      (r) => r.id !== record.id && buildHistoryDedupKey(r) !== dedupKey
+      (r) => r.id !== cleanRecord.id && buildHistoryDedupKey(r) !== dedupKey
     );
-    local.history.unshift(record);
+    local.history.unshift(cleanRecord);
     local.history = local.history.slice(0, 1500);
     await this.flushLocal();
   }
@@ -539,58 +617,49 @@ class GuiasSupabaseStorage implements GuiasStorageAdapter {
     courier?: string;
     status?: string;
   }): Promise<DispatchHistoryRecord[]> {
+    const applyFilters = (source: DispatchHistoryRecord[]) =>
+      source.filter((rec) => {
+        if (filters?.dateKey && rec.dateKey !== filters.dateKey) return false;
+        if (
+          filters?.courier &&
+          filters.courier !== 'ALL' &&
+          rec.courier !== filters.courier
+        ) {
+          return false;
+        }
+        if (
+          filters?.status &&
+          filters.status !== 'ALL' &&
+          rec.status !== filters.status
+        ) {
+          return false;
+        }
+        return true;
+      });
+
     if (await this.ensureSupabaseIfAvailable()) {
-      const cfg = this.supabaseCfg!;
-      try {
-        const params = new URLSearchParams();
-        params.set('select', 'payload');
-        params.set('order', 'dispatched_at.desc');
-        params.set('limit', '1000');
-        if (filters?.dateKey) params.set('date_key', `eq.${filters.dateKey}`);
-        if (filters?.courier && filters.courier !== 'ALL') {
-          params.set('courier', `eq.${filters.courier}`);
+      // Serve in ~0ms from pre-warmed RAM cache; trigger non-blocking background sync every 60s
+      if (this.historyRamCache) {
+        if (Date.now() - this.lastHistorySyncAt > 60_000) {
+          void this.hydrateSupabaseHistoryCache(true);
         }
-        if (filters?.status && filters.status !== 'ALL') {
-          params.set('status', `eq.${filters.status}`);
-        }
-        const res = await fetch(`${cfg.origin}/rest/v1/guiabot_history?${params.toString()}`, {
-          headers: buildSupabaseHeaders(cfg.apiKey, undefined, this.useBearerHeader),
-        });
-        if (res.ok) {
-          const rows = (await res.json()) as Array<{ payload?: DispatchHistoryRecord }>;
-          const parsed = rows
-            .map((r) => r.payload)
-            .filter((p): p is DispatchHistoryRecord => Boolean(p && p.id));
-          return deduplicateHistoryRecords(parsed);
-        }
-      } catch (err) {
-        console.warn('[GuiasStorage] Supabase listHistory fallback a local:', err);
+        return applyFilters(this.historyRamCache);
+      }
+      const hydrated = await this.hydrateSupabaseHistoryCache(true);
+      if (this.historyRamCache) {
+        return applyFilters(hydrated);
       }
     }
 
     const local = await this.loadLocal();
-    const filtered = local.history.filter((rec) => {
-      if (filters?.dateKey && rec.dateKey !== filters.dateKey) return false;
-      if (
-        filters?.courier &&
-        filters.courier !== 'ALL' &&
-        rec.courier !== filters.courier
-      ) {
-        return false;
-      }
-      if (
-        filters?.status &&
-        filters.status !== 'ALL' &&
-        rec.status !== filters.status
-      ) {
-        return false;
-      }
-      return true;
-    });
-    return deduplicateHistoryRecords(filtered);
+    return deduplicateHistoryRecords(applyFilters(local.history));
   }
 
   public async getHistoryById(id: string): Promise<DispatchHistoryRecord | null> {
+    if (this.historyRamCache) {
+      const cached = this.historyRamCache.find((r) => r.id === id);
+      if (cached) return cached;
+    }
     if (await this.ensureSupabaseIfAvailable()) {
       const cfg = this.supabaseCfg!;
       try {
@@ -611,6 +680,9 @@ class GuiasSupabaseStorage implements GuiasStorageAdapter {
   }
 
   public async deleteHistoryRecord(id: string): Promise<void> {
+    if (this.historyRamCache) {
+      this.historyRamCache = this.historyRamCache.filter((r) => r.id !== id);
+    }
     if (await this.ensureSupabaseIfAvailable()) {
       const cfg = this.supabaseCfg!;
       try {

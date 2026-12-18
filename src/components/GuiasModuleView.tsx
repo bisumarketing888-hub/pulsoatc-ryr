@@ -90,12 +90,44 @@ const INITIAL_SETTINGS: AppSettings = {
   tealcaGroupName: '',
 };
 
+const HISTORY_BROWSER_CACHE_KEY = 'pulsoatc_guias_history_cache_v1';
+
+function loadCachedHistorySnapshot(): DispatchHistoryRecord[] {
+  try {
+    const raw = localStorage.getItem(HISTORY_BROWSER_CACHE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as DispatchHistoryRecord[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveCachedHistorySnapshot(records: DispatchHistoryRecord[]): void {
+  try {
+    // Store lightweight snapshot (up to 400 recent records without image URLs) for 0ms paint on reload
+    const compact = records.slice(0, 400).map(({ imageUrl: _omit, ...rest }) => rest);
+    localStorage.setItem(HISTORY_BROWSER_CACHE_KEY, JSON.stringify(compact));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 function todayIsoDate(): string {
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, '0');
-  const d = String(now.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Caracas',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+  } catch {
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = String(now.getMonth() + 1).padStart(2, '0');
+    const d = String(now.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
 }
 
 function mapHostBaileysToWhatsAppState(
@@ -175,7 +207,7 @@ export function GuiasModuleView({
 
   const [rawHistoryRecords, setRawHistoryRecords] = useState<
     DispatchHistoryRecord[]
-  >([]);
+  >(() => loadCachedHistorySnapshot());
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyDateFilter, setHistoryDateFilter] =
     useState<string>(todayIsoDate());
@@ -297,7 +329,9 @@ export function GuiasModuleView({
     }
     try {
       const res = await api.getHistory();
-      setRawHistoryRecords(Array.isArray(res?.records) ? res.records : []);
+      const nextRecords = Array.isArray(res?.records) ? res.records : [];
+      setRawHistoryRecords(nextRecords);
+      saveCachedHistorySnapshot(nextRecords);
     } catch (err) {
       if ((err as { status?: number })?.status === 401) {
         onUnauthorizedRef.current?.();
@@ -486,6 +520,8 @@ export function GuiasModuleView({
           api.getWhatsAppStatus(),
           api.getDispatchStatus(),
           api.getHealth().catch(() => null),
+          refreshHistory(false),
+          syncGroupInbox(true),
         ]);
       const normalizedSettings: AppSettings = {
         ...INITIAL_SETTINGS,
@@ -523,7 +559,6 @@ export function GuiasModuleView({
       if (loadedHealth && typeof loadedHealth === 'object' && 'ok' in loadedHealth) {
         setHealth(loadedHealth);
       }
-      await Promise.all([refreshHistory(false), syncGroupInbox(true)]);
     } catch (err) {
       if ((err as { status?: number })?.status === 401) {
         onUnauthorizedRef.current?.();
