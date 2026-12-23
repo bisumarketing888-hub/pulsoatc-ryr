@@ -25,15 +25,79 @@ export type AutoDispatchHandler = (
   guide: GuideItem
 ) => Promise<{ enqueued: boolean; error?: string }>;
 
+const PROCESSED_MSG_IDS_KV_KEY = 'wa_processed_group_msg_ids';
+
+function raceJobTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(label)), ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 class GroupInboxService {
   private items: GuideItem[] = [];
   private seenMessageIds = new Set<string>();
-  private queue: Array<{ id: string; buffer: Buffer; mimeType: string; courierHint: CourierType }> = [];
+  private completedMessageIds = new Set<string>();
+  private saveCompletedIdsTimer: ReturnType<typeof setTimeout> | null = null;
+  private queue: Array<{
+    id: string;
+    messageId: string;
+    buffer: Buffer;
+    mimeType: string;
+    courierHint: CourierType;
+  }> = [];
   private processing = false;
+  private lastDrainActivityAt = 0;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private storageAdapter: GuiasStorageAdapter = defaultStorage;
   private autoDispatchHandler: AutoDispatchHandler | null = null;
   private revision = 1;
   private hydrated = false;
+
+  constructor() {
+    // 25s self-healing heartbeat: unlocks any stalled OCR job & flushes waiting Green guides
+    this.heartbeatTimer = setInterval(() => {
+      if (this.processing && this.lastDrainActivityAt > 0 && Date.now() - this.lastDrainActivityAt > 90_000) {
+        console.warn('[GroupInbox Watchdog] OCR estancado detectado (>90s); liberando cola de lectura...');
+        this.processing = false;
+      }
+      if (this.queue.length > 0 && !this.processing) {
+        void this.drainQueue();
+      }
+      void this.flushPendingGreenAutoDispatches();
+    }, 25_000);
+    this.heartbeatTimer.unref?.();
+  }
+
+  public hasProcessedMessageId(messageId: string): boolean {
+    if (!messageId) return false;
+    return this.seenMessageIds.has(messageId) || this.completedMessageIds.has(messageId);
+  }
+
+  private markMessageCompleted(messageId: string): void {
+    if (!messageId || messageId.startsWith('sim-')) return;
+    this.completedMessageIds.add(messageId);
+    while (this.completedMessageIds.size > 2500) {
+      const oldest = this.completedMessageIds.values().next().value;
+      if (oldest) this.completedMessageIds.delete(oldest);
+      else break;
+    }
+    if (this.saveCompletedIdsTimer) return;
+    this.saveCompletedIdsTimer = setTimeout(() => {
+      this.saveCompletedIdsTimer = null;
+      const arr = Array.from(this.completedMessageIds);
+      void defaultStorage.setKV(PROCESSED_MSG_IDS_KV_KEY, JSON.stringify(arr)).catch(() => {});
+    }, 1200);
+  }
 
   private bumpRevision(): void {
     this.revision += 1;
@@ -56,6 +120,22 @@ class GroupInboxService {
     this.hydrated = true;
     try {
       await this.storageAdapter.init?.();
+      try {
+        const rawIds = await defaultStorage.getKV(PROCESSED_MSG_IDS_KV_KEY);
+        if (rawIds) {
+          const parsedIds = JSON.parse(rawIds);
+          if (Array.isArray(parsedIds)) {
+            for (const id of parsedIds.slice(-2500)) {
+              if (typeof id === 'string' && id) {
+                this.completedMessageIds.add(id);
+                this.seenMessageIds.add(id);
+              }
+            }
+          }
+        }
+      } catch {
+        // non-fatal
+      }
       const saved = (await this.storageAdapter.getPendingReviewItems?.()) || [];
       if (saved.length > 0) {
         const existingIds = new Set(this.items.map((i) => i.id));
@@ -250,11 +330,11 @@ class GroupInboxService {
   }
 
   public enqueueIncomingPhoto(photo: IncomingGroupPhoto): GuideItem | null {
-    if (this.seenMessageIds.has(photo.messageId)) {
+    if (this.hasProcessedMessageId(photo.messageId)) {
       return null;
     }
     this.seenMessageIds.add(photo.messageId);
-    if (this.seenMessageIds.size > 1500) {
+    if (this.seenMessageIds.size > 4000) {
       const oldest = this.seenMessageIds.values().next().value;
       if (oldest) this.seenMessageIds.delete(oldest);
     }
@@ -290,13 +370,14 @@ class GroupInboxService {
     };
 
     this.items.unshift(placeholder);
-    if (this.items.length > 80) {
-      this.items = this.items.slice(0, 80);
+    if (this.items.length > 250) {
+      this.items = this.items.slice(0, 250);
     }
     this.bumpRevision();
 
     this.queue.push({
       id,
+      messageId: photo.messageId,
       buffer: photo.imageBuffer,
       mimeType: mime,
       courierHint: photo.courierHint,
@@ -338,181 +419,30 @@ class GroupInboxService {
   private async drainQueue(): Promise<void> {
     if (this.processing) return;
     this.processing = true;
+    this.lastDrainActivityAt = Date.now();
 
     try {
       while (this.queue.length > 0) {
+        this.lastDrainActivityAt = Date.now();
         const job = this.queue.shift();
         if (!job) break;
 
         const target = this.items.find((i) => i.id === job.id);
-        if (!target) continue;
+        if (!target) {
+          this.markMessageCompleted(job.messageId);
+          continue;
+        }
 
         target.analysisState = 'analyzing';
         this.bumpRevision();
 
         try {
-          const [settings, sentHistory] = await Promise.all([
-            this.storageAdapter.getSettings(),
-            this.storageAdapter.listHistory({ status: 'sent' }).catch(() => []),
-          ]);
-          const alreadySentSet = new Set(
-            sentHistory
-              .map((r) => cleanTrackingNumber(r.trackingNumber || ''))
-              .filter((t) => t.length >= 6)
+          await raceJobTimeout(
+            this.processOneQueuedJob(job),
+            75_000,
+            'Tiempo agotado (75s) analizando foto del grupo.'
           );
-
-          // Compare only against active non-sent items (exclude old failed/pending-review items from causing false phone-duplicate warnings on fresh green guides)
-          const evaluateCurrent = (item: GuideItem) =>
-            evaluateGuideItem(item, {
-              blacklist: settings.blacklistPhones,
-              batchItems: this.items
-                .filter((it) => it.dispatchStatus !== 'sent' && !it.needsManualReview)
-                .map((it) => ({
-                  id: it.id,
-                  trackingNumber: it.trackingNumber,
-                  phoneNormalized: it.phoneNormalized || it.phoneRaw,
-                })),
-              alreadySentTrackingNumbers: alreadySentSet,
-            });
-
-          const base64 = job.buffer.toString('base64');
-          let lastErr: Error | null = null;
-          let finalEval: ReturnType<typeof evaluateGuideItem> | null = null;
-          let attemptsDone = 0;
-
-          // Up to 2 automatic review passes:
-          // - Pass 1: fast OCR + traffic-light check
-          // - Pass 2: fallback OCR model if Pass 1 errored or stayed Yellow/Red (not duplicate/blacklist)
-          // - If still not Green after 2 passes -> route cleanly to Manual Review ("Pendientes de Revisión")
-          for (const retryPass of [false, true]) {
-            attemptsDone += 1;
-            const current = this.items.find((i) => i.id === job.id);
-            if (!current) break;
-
-            try {
-              const extracted = await analyzeShippingGuideImage(
-                base64,
-                job.mimeType,
-                settings.blacklistPhones,
-                { retryPass }
-              );
-
-              current.firstName = extracted.firstName;
-              current.lastName = extracted.lastName;
-              current.cedula = extracted.cedula;
-              current.phoneRaw = extracted.phoneRaw;
-              current.phoneNormalized = extracted.phoneNormalized;
-              current.courier =
-                extracted.courier !== 'OTRO' ? extracted.courier : job.courierHint;
-              current.trackingNumber = extracted.trackingNumber;
-              current.destination = extracted.destination;
-              current.confidence = extracted.confidence;
-              current.ocrDurationMs = extracted.durationMs;
-              current.modelUsed = extracted.modelUsed;
-              current.analysisState = 'done';
-              current.analysisError = undefined;
-              current.reviewAttempts = attemptsDone;
-
-              const evalRes = evaluateCurrent(current);
-              current.phoneNormalized = evalRes.phoneNormalized || current.phoneNormalized;
-              current.trackingNumber = evalRes.trackingCleaned || current.trackingNumber;
-              current.status = evalRes.status;
-              current.issues = evalRes.issues;
-              finalEval = evalRes;
-              lastErr = null;
-
-              if (evalRes.status === 'green' && evalRes.canDispatch) {
-                break;
-              }
-
-              // Do not waste Pass 2 on definitive duplicates already sent in history or same batch
-              const isDefinitiveDuplicate = evalRes.issues.some((iss) => {
-                const lower = iss.toLowerCase();
-                return (
-                  lower.includes('ya fue enviada anteriormente') ||
-                  lower.includes('ya enviada anteriormente') ||
-                  lower.includes('guía duplicada')
-                );
-              });
-              if (isDefinitiveDuplicate) {
-                break;
-              }
-            } catch (err) {
-              lastErr = err instanceof Error ? err : new Error(String(err));
-              current.reviewAttempts = attemptsDone;
-            }
-
-            if (!retryPass) {
-              await new Promise((r) => setTimeout(r, lastErr ? 2200 : 900));
-            }
-          }
-
-          const current = this.items.find((i) => i.id === job.id);
-          if (!current) continue;
-
-          if (finalEval && finalEval.status === 'green' && finalEval.canDispatch) {
-            current.needsManualReview = false;
-            current.selectedForDispatch = true;
-
-            // 24/7 Server Auto-Dispatch when Modo Rápido is enabled (works even with PC turned off!)
-            const autoSendEnabled = settings.autoSendOnGreen !== false;
-            if (autoSendEnabled && this.autoDispatchHandler) {
-              try {
-                const dispatchRes = await this.autoDispatchHandler({ ...current });
-                if (dispatchRes.enqueued) {
-                  current.dispatchStatus = 'queued';
-                  current.selectedForDispatch = false;
-                  console.log(
-                    `[GroupInbox 24/7] Guía ${current.courier} ${current.trackingNumber} en Verde -> auto-encolada para envío por WhatsApp.`
-                  );
-                } else if (dispatchRes.error?.toLowerCase().includes('duplicada')) {
-                  // Hard duplicate blocked at queue level: remove cleanly so it is never re-sent or shown as pending
-                  this.items = this.items.filter((i) => i.id !== current.id);
-                  console.log(
-                    `[GroupInbox 24/7] Guía duplicada ${current.courier} ${current.trackingNumber} bloqueada (no se reenvía).`
-                  );
-                } else {
-                  console.warn(
-                    `[GroupInbox 24/7] Guía ${current.trackingNumber} en Verde en espera de reconexión: ${dispatchRes.error || 'WhatsApp desconectado'}`
-                  );
-                }
-              } catch (err) {
-                console.warn('[GroupInbox 24/7] Error en auto-despacho:', err);
-              }
-            }
-          } else {
-            // Still Yellow or Red after 2 review passes -> Park in Manual Review (unless it's a pure duplicate already sent)
-            if (lastErr && current.analysisState !== 'done') {
-              current.analysisState = 'error';
-              current.analysisError = lastErr.message;
-              current.status = 'red';
-              current.issues = [lastErr.message];
-            }
-            const isAlreadySentDuplicate = (current.issues || []).some((iss) => {
-              const lower = iss.toLowerCase();
-              return (
-                lower.includes('ya fue enviada anteriormente') ||
-                lower.includes('ya enviada anteriormente')
-              );
-            });
-            if (isAlreadySentDuplicate) {
-              // Do not re-send and do not clutter manual review with already-sent duplicates
-              this.items = this.items.filter((i) => i.id !== current.id);
-              console.log(
-                `[GroupInbox 24/7] Guía ${current.trackingNumber} ya fue enviada anteriormente -> descartada para evitar doble envío.`
-              );
-            } else {
-              current.reviewAttempts = Math.max(2, attemptsDone);
-              current.needsManualReview = true;
-              current.selectedForDispatch = false;
-              console.log(
-                `[GroupInbox 24/7] Guía ${current.trackingNumber || current.fileName} quedó en ${current.status.toUpperCase()} tras ${current.reviewAttempts} revisiones -> guardada en Pendientes de Revisión Manual.`
-              );
-            }
-          }
-
-          this.bumpRevision();
-          await this.persistPendingReview();
+          this.markMessageCompleted(job.messageId);
         } catch (err) {
           const current = this.items.find((i) => i.id === job.id);
           if (current) {
@@ -530,11 +460,177 @@ class GroupInboxService {
             this.bumpRevision();
             await this.persistPendingReview();
           }
+          this.markMessageCompleted(job.messageId);
+        } finally {
+          this.lastDrainActivityAt = Date.now();
         }
       }
     } finally {
       this.processing = false;
     }
+  }
+
+  private async processOneQueuedJob(job: {
+    id: string;
+    messageId: string;
+    buffer: Buffer;
+    mimeType: string;
+    courierHint: CourierType;
+  }): Promise<void> {
+    const [settings, sentHistory] = await Promise.all([
+      this.storageAdapter.getSettings(),
+      this.storageAdapter.listHistory({ status: 'sent' }).catch(() => []),
+    ]);
+    const alreadySentSet = new Set(
+      sentHistory
+        .map((r) => cleanTrackingNumber(r.trackingNumber || ''))
+        .filter((t) => t.length >= 6)
+    );
+
+    // Compare only against active non-sent items (exclude old failed/pending-review items from causing false phone-duplicate warnings on fresh green guides)
+    const evaluateCurrent = (item: GuideItem) =>
+      evaluateGuideItem(item, {
+        blacklist: settings.blacklistPhones,
+        batchItems: this.items
+          .filter((it) => it.dispatchStatus !== 'sent' && !it.needsManualReview)
+          .map((it) => ({
+            id: it.id,
+            trackingNumber: it.trackingNumber,
+            phoneNormalized: it.phoneNormalized || it.phoneRaw,
+          })),
+        alreadySentTrackingNumbers: alreadySentSet,
+      });
+
+    const base64 = job.buffer.toString('base64');
+    let lastErr: Error | null = null;
+    let finalEval: ReturnType<typeof evaluateGuideItem> | null = null;
+    let attemptsDone = 0;
+
+    for (const retryPass of [false, true]) {
+      this.lastDrainActivityAt = Date.now();
+      attemptsDone += 1;
+      const current = this.items.find((i) => i.id === job.id);
+      if (!current) break;
+
+      try {
+        const extracted = await analyzeShippingGuideImage(
+          base64,
+          job.mimeType,
+          settings.blacklistPhones,
+          { retryPass }
+        );
+
+        current.firstName = extracted.firstName;
+        current.lastName = extracted.lastName;
+        current.cedula = extracted.cedula;
+        current.phoneRaw = extracted.phoneRaw;
+        current.phoneNormalized = extracted.phoneNormalized;
+        current.courier =
+          extracted.courier !== 'OTRO' ? extracted.courier : job.courierHint;
+        current.trackingNumber = extracted.trackingNumber;
+        current.destination = extracted.destination;
+        current.confidence = extracted.confidence;
+        current.ocrDurationMs = extracted.durationMs;
+        current.modelUsed = extracted.modelUsed;
+        current.analysisState = 'done';
+        current.analysisError = undefined;
+        current.reviewAttempts = attemptsDone;
+
+        const evalRes = evaluateCurrent(current);
+        current.phoneNormalized = evalRes.phoneNormalized || current.phoneNormalized;
+        current.trackingNumber = evalRes.trackingCleaned || current.trackingNumber;
+        current.status = evalRes.status;
+        current.issues = evalRes.issues;
+        finalEval = evalRes;
+        lastErr = null;
+
+        if (evalRes.status === 'green' && evalRes.canDispatch) {
+          break;
+        }
+
+        const isDefinitiveDuplicate = evalRes.issues.some((iss) => {
+          const lower = iss.toLowerCase();
+          return (
+            lower.includes('ya fue enviada anteriormente') ||
+            lower.includes('ya enviada anteriormente') ||
+            lower.includes('guía duplicada')
+          );
+        });
+        if (isDefinitiveDuplicate) {
+          break;
+        }
+      } catch (err) {
+        lastErr = err instanceof Error ? err : new Error(String(err));
+        current.reviewAttempts = attemptsDone;
+      }
+
+      if (!retryPass) {
+        await new Promise((r) => setTimeout(r, lastErr ? 2200 : 900));
+      }
+    }
+
+    const current = this.items.find((i) => i.id === job.id);
+    if (!current) return;
+
+    if (finalEval && finalEval.status === 'green' && finalEval.canDispatch) {
+      current.needsManualReview = false;
+      current.selectedForDispatch = true;
+
+      const autoSendEnabled = settings.autoSendOnGreen !== false;
+      if (autoSendEnabled && this.autoDispatchHandler) {
+        try {
+          const dispatchRes = await this.autoDispatchHandler({ ...current });
+          if (dispatchRes.enqueued) {
+            current.dispatchStatus = 'queued';
+            current.selectedForDispatch = false;
+            console.log(
+              `[GroupInbox 24/7] Guía ${current.courier} ${current.trackingNumber} en Verde -> auto-encolada para envío por WhatsApp.`
+            );
+          } else if (dispatchRes.error?.toLowerCase().includes('duplicada')) {
+            this.items = this.items.filter((i) => i.id !== current.id);
+            console.log(
+              `[GroupInbox 24/7] Guía duplicada ${current.courier} ${current.trackingNumber} bloqueada (no se reenvía).`
+            );
+          } else {
+            console.warn(
+              `[GroupInbox 24/7] Guía ${current.trackingNumber} en Verde en espera de reconexión: ${dispatchRes.error || 'WhatsApp desconectado'}`
+            );
+          }
+        } catch (err) {
+          console.warn('[GroupInbox 24/7] Error en auto-despacho:', err);
+        }
+      }
+    } else {
+      if (lastErr && current.analysisState !== 'done') {
+        current.analysisState = 'error';
+        current.analysisError = lastErr.message;
+        current.status = 'red';
+        current.issues = [lastErr.message];
+      }
+      const isAlreadySentDuplicate = (current.issues || []).some((iss) => {
+        const lower = iss.toLowerCase();
+        return (
+          lower.includes('ya fue enviada anteriormente') ||
+          lower.includes('ya enviada anteriormente')
+        );
+      });
+      if (isAlreadySentDuplicate) {
+        this.items = this.items.filter((i) => i.id !== current.id);
+        console.log(
+          `[GroupInbox 24/7] Guía ${current.trackingNumber} ya fue enviada anteriormente -> descartada para evitar doble envío.`
+        );
+      } else {
+        current.reviewAttempts = Math.max(2, attemptsDone);
+        current.needsManualReview = true;
+        current.selectedForDispatch = false;
+        console.log(
+          `[GroupInbox 24/7] Guía ${current.trackingNumber || current.fileName} quedó en ${current.status.toUpperCase()} tras ${current.reviewAttempts} revisiones -> guardada en Pendientes de Revisión Manual.`
+        );
+      }
+    }
+
+    this.bumpRevision();
+    await this.persistPendingReview();
   }
 }
 

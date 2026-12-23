@@ -203,6 +203,34 @@ export async function useSupabaseAuthState(
         }
         scheduleKeysFlush();
       },
+      clear: async () => {
+        keysStore = {};
+        scheduleKeysFlush();
+      },
+      list: async function* <T extends keyof SignalDataTypeMap>(type: T) {
+        const prefix = `${String(type)}:`;
+        for (const [storeKey, rawVal] of Object.entries(keysStore)) {
+          if (!storeKey.startsWith(prefix) || rawVal === null || rawVal === undefined) {
+            continue;
+          }
+          const id = storeKey.slice(prefix.length);
+          let val: unknown = rawVal;
+          if (type === 'app-state-sync-key' && val) {
+            val = proto.Message.AppStateSyncKeyData.fromObject(
+              val as Record<string, unknown>
+            );
+          }
+          yield [id, val as SignalDataTypeMap[T]];
+        }
+      },
+      listIds: async function* <T extends keyof SignalDataTypeMap>(type: T) {
+        const prefix = `${String(type)}:`;
+        for (const [storeKey, rawVal] of Object.entries(keysStore)) {
+          if (storeKey.startsWith(prefix) && rawVal !== null && rawVal !== undefined) {
+            yield storeKey.slice(prefix.length);
+          }
+        }
+      },
     },
   };
 

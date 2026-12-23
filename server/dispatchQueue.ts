@@ -144,6 +144,22 @@ function makeIdleProgress(): DispatchJobProgress {
   };
 }
 
+function raceTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 export class DispatchQueueService {
   private readonly deps: DispatchQueueDeps;
   private readonly orderAdapter: GuiasOrderAdapter;
@@ -155,10 +171,56 @@ export class DispatchQueueService {
   private knownEntryIds = new Set<string>();
   private activeTrackingKeys = new Set<string>();
   private activeWorker: Promise<void> | null = null;
+  private lastWorkerActivityAt = 0;
+  private watchdogTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(deps: DispatchQueueDeps) {
     this.deps = deps;
     this.orderAdapter = deps.orderAdapter ?? noopOrderAdapter;
+
+    // Self-healing queue watchdog: if a worker ever stalls >95s on a dead socket promise, automatically unlock & resume pendingQueue
+    this.watchdogTimer = setInterval(() => {
+      if (this.progress.state !== 'running') return;
+      if (this.lastWorkerActivityAt > 0 && Date.now() - this.lastWorkerActivityAt > 95_000) {
+        console.warn(
+          `[DispatchQueue Watchdog] Worker estancado detectado (>95s). Desbloqueando cola (${this.pendingQueue.length} pendiente(s))...`
+        );
+        this.recoverStalledWorker();
+      }
+    }, 30_000);
+    this.watchdogTimer.unref?.();
+  }
+
+  private isWorkerHealthy(): boolean {
+    if (this.progress.state !== 'running' || !this.activeWorker) return false;
+    if (this.lastWorkerActivityAt > 0 && Date.now() - this.lastWorkerActivityAt > 95_000) {
+      return false;
+    }
+    return true;
+  }
+
+  private recoverStalledWorker(): void {
+    this.runToken += 1;
+    const myToken = this.runToken;
+    this.cancelRequested = false;
+    this.lastWorkerActivityAt = Date.now();
+    if (this.pendingQueue.length === 0) {
+      this.activeTrackingKeys.clear();
+      this.activeWorker = null;
+      this.progress.state = 'completed';
+      this.progress.currentRecipient = null;
+      this.progress.currentTracking = null;
+      this.progress.nextSendInSeconds = 0;
+      this.progress.finishedAt = new Date().toISOString();
+      return;
+    }
+    const worker = this.runQueueWorker(myToken);
+    this.activeWorker = worker;
+    worker.finally(() => {
+      if (this.activeWorker === worker) {
+        this.activeWorker = null;
+      }
+    });
   }
 
   private getTrackingKey(entry: Pick<DispatchBatchEntry, 'trackingNumber'>): string {
@@ -269,7 +331,7 @@ export class DispatchQueueService {
       };
     }
 
-    if (this.progress.state === 'running' && this.activeWorker) {
+    if (this.isWorkerHealthy()) {
       let addedCount = 0;
       for (const entry of filteredEntries) {
         if (!this.knownEntryIds.has(entry.id)) {
@@ -288,19 +350,29 @@ export class DispatchQueueService {
       };
     }
 
+    // Preserve any leftover items if recovering from a stalled worker
+    const preserved = [...this.pendingQueue];
+    const combined = [...preserved];
+    for (const e of filteredEntries) {
+      if (!combined.some((c) => c.id === e.id)) {
+        combined.push(e);
+      }
+    }
+
     this.runToken += 1;
     const myToken = this.runToken;
     this.cancelRequested = false;
-    this.knownEntryIds = new Set(filteredEntries.map((e) => e.id));
+    this.lastWorkerActivityAt = Date.now();
+    this.knownEntryIds = new Set(combined.map((e) => e.id));
     this.activeTrackingKeys = new Set(
-      filteredEntries.map((e) => this.getTrackingKey(e)).filter(Boolean)
+      combined.map((e) => this.getTrackingKey(e)).filter(Boolean)
     );
-    this.pendingQueue = [...filteredEntries];
+    this.pendingQueue = combined;
 
     this.progress = {
       jobId: crypto.randomUUID(),
       state: 'running',
-      total: filteredEntries.length,
+      total: combined.length,
       processed: 0,
       sent: 0,
       failed: 0,
@@ -343,7 +415,7 @@ export class DispatchQueueService {
 
     const tKey = this.getTrackingKey(entry);
     if (tKey) {
-      if (this.activeTrackingKeys.has(tKey)) {
+      if (this.activeTrackingKeys.has(tKey) && this.isWorkerHealthy()) {
         return {
           enqueued: false,
           error: 'Guía duplicada bloqueada (ya está en cola de envío).',
@@ -360,7 +432,7 @@ export class DispatchQueueService {
       }
     }
 
-    if (this.progress.state === 'running') {
+    if (this.isWorkerHealthy()) {
       if (this.knownEntryIds.has(entry.id)) {
         return { enqueued: true, progress: this.getProgress() };
       }
@@ -371,16 +443,25 @@ export class DispatchQueueService {
       return { enqueued: true, progress: this.getProgress() };
     }
 
+    // If a previous worker stalled, keep any un-dispatched items and restart cleanly
+    const combined = [...this.pendingQueue];
+    if (!combined.some((c) => c.id === entry.id)) {
+      combined.push(entry);
+    }
+
     this.runToken += 1;
     const myToken = this.runToken;
     this.cancelRequested = false;
-    this.knownEntryIds = new Set([entry.id]);
-    this.activeTrackingKeys = new Set(tKey ? [tKey] : []);
-    this.pendingQueue = [entry];
+    this.lastWorkerActivityAt = Date.now();
+    this.knownEntryIds = new Set(combined.map((e) => e.id));
+    this.activeTrackingKeys = new Set(
+      combined.map((e) => this.getTrackingKey(e)).filter(Boolean)
+    );
+    this.pendingQueue = combined;
     this.progress = {
       jobId: crypto.randomUUID(),
       state: 'running',
-      total: 1,
+      total: combined.length,
       processed: 0,
       sent: 0,
       failed: 0,
@@ -407,11 +488,13 @@ export class DispatchQueueService {
     const isStale = () => this.cancelRequested || this.runToken !== token;
 
     try {
+      this.lastWorkerActivityAt = Date.now();
       const settings = await this.deps.storage.getSettings();
 
       while (this.pendingQueue.length > 0) {
         if (isStale()) break;
 
+        this.lastWorkerActivityAt = Date.now();
         const entry = this.pendingQueue.shift()!;
         const tKey = this.getTrackingKey(entry);
         const fullName = `${entry.firstName} ${entry.lastName}`.trim();
@@ -421,9 +504,36 @@ export class DispatchQueueService {
 
         let result: DispatchHistoryRecord;
         try {
-          result = await this.dispatchSingle(entry, settings, 0);
+          // Hard 80s ceiling per guide so a hung socket promise can NEVER deadlock the queue
+          result = await raceTimeout(
+            this.dispatchSingle(entry, settings, 0),
+            80_000,
+            'Tiempo de espera agotado (80s) enviando guía por WhatsApp.'
+          );
+        } catch (err) {
+          const errMsg =
+            err instanceof Error ? err.message : 'Error inesperado enviando guía.';
+          result = {
+            id: crypto.randomUUID(),
+            dispatchedAt: new Date().toISOString(),
+            dateKey: todayDateKey(),
+            firstName: entry.firstName,
+            lastName: entry.lastName,
+            phoneNormalized: entry.phoneNormalized,
+            courier: entry.courier,
+            trackingNumber: entry.trackingNumber,
+            destination: entry.destination,
+            messageSent: '',
+            status: 'failed',
+            errorMessage: errMsg,
+            waVerified: true,
+            retryCount: 0,
+            simulated: false,
+          };
+          await this.deps.storage.saveHistoryRecord(result).catch(() => {});
         } finally {
           if (tKey) this.activeTrackingKeys.delete(tKey);
+          this.lastWorkerActivityAt = Date.now();
         }
         try {
           this.deps.onItemDispatched?.(entry, result);
@@ -559,11 +669,32 @@ export class DispatchQueueService {
       }
     }
 
-    const check = await this.deps.whatsappManager.checkNumberExists(
-      entry.phoneNormalized
-    );
+    let check = await raceTimeout(
+      this.deps.whatsappManager.checkNumberExists(entry.phoneNormalized),
+      18_000,
+      'Timeout verificando número en WhatsApp (18s).'
+    ).catch((err) => ({
+      exists: false,
+      simulated: false,
+      error: err instanceof Error ? err.message : 'Timeout verificando número en WhatsApp.',
+    }));
 
-    if (!check.exists) {
+    // If check failed due to transient socket/timeout error (check.error is set), wait 3s and retry once
+    if (!check.exists && check.error) {
+      await new Promise((r) => setTimeout(r, 3_000));
+      check = await raceTimeout(
+        this.deps.whatsappManager.checkNumberExists(entry.phoneNormalized),
+        18_000,
+        'Timeout verificando número en WhatsApp (reintento).'
+      ).catch((err) => ({
+        exists: false,
+        simulated: false,
+        error: err instanceof Error ? err.message : 'Timeout verificando número en WhatsApp.',
+      }));
+    }
+
+    // Only reject as permanent no-WhatsApp when WhatsApp explicitly confirmed `!check.exists && !check.error`
+    if (!check.exists && !check.error) {
       const failedRec: DispatchHistoryRecord = {
         id: recordId,
         dispatchedAt: new Date().toISOString(),
@@ -577,8 +708,7 @@ export class DispatchQueueService {
         messageSent,
         imageUrl: entry.imageUrl?.startsWith('/src/') ? entry.imageUrl : undefined,
         status: 'failed',
-        errorMessage:
-          check.error || 'El número no está registrado en WhatsApp.',
+        errorMessage: 'El número no está registrado en WhatsApp.',
         waVerified: false,
         retryCount,
         simulated: Boolean(check.simulated),
@@ -588,16 +718,47 @@ export class DispatchQueueService {
     }
 
     const { buffer, mimeType } = await resolveImageBuffer(entry.imageUrl);
-    const sendRes = await this.deps.whatsappManager.sendGuideImage({
-      phoneE164: entry.phoneNormalized,
-      caption: messageSent,
-      imageBuffer: buffer,
-      mimeType: entry.mimeType || mimeType,
-      recipientName: `${entry.firstName || ''} ${entry.lastName || ''}`.trim() || undefined,
-      courier: entry.courier,
-      trackingNumber: entry.trackingNumber,
-      destination: entry.destination,
-    });
+    let sendRes = await raceTimeout(
+      this.deps.whatsappManager.sendGuideImage({
+        phoneE164: entry.phoneNormalized,
+        caption: messageSent,
+        imageBuffer: buffer,
+        mimeType: entry.mimeType || mimeType,
+        recipientName: `${entry.firstName || ''} ${entry.lastName || ''}`.trim() || undefined,
+        courier: entry.courier,
+        trackingNumber: entry.trackingNumber,
+        destination: entry.destination,
+      }),
+      35_000,
+      'Timeout enviando imagen de guía por WhatsApp (35s).'
+    ).catch((err) => ({
+      ok: false,
+      simulated: false,
+      error: err instanceof Error ? err.message : 'Timeout enviando imagen por WhatsApp.',
+    }));
+
+    // Automatic single retry after 4s on transient socket/network send failure
+    if (!sendRes.ok) {
+      await new Promise((r) => setTimeout(r, 4_000));
+      sendRes = await raceTimeout(
+        this.deps.whatsappManager.sendGuideImage({
+          phoneE164: entry.phoneNormalized,
+          caption: messageSent,
+          imageBuffer: buffer,
+          mimeType: entry.mimeType || mimeType,
+          recipientName: `${entry.firstName || ''} ${entry.lastName || ''}`.trim() || undefined,
+          courier: entry.courier,
+          trackingNumber: entry.trackingNumber,
+          destination: entry.destination,
+        }),
+        35_000,
+        'Timeout enviando imagen de guía por WhatsApp (reintento).'
+      ).catch((err) => ({
+        ok: false,
+        simulated: false,
+        error: err instanceof Error ? err.message : 'Timeout enviando imagen por WhatsApp.',
+      }));
+    }
 
     const dispatchedAt = new Date().toISOString();
     let matchedOrderId = entry.matchedOrderId;
@@ -678,6 +839,7 @@ export class DispatchQueueService {
   ): Promise<void> {
     const endAt = Date.now() + totalMs;
     while (Date.now() < endAt && !this.cancelRequested && this.runToken === token) {
+      this.lastWorkerActivityAt = Date.now();
       const remainingSec = Math.max(0, Math.ceil((endAt - Date.now()) / 1000));
       this.progress.nextSendInSeconds = remainingSec;
       const step = Math.min(250, Math.max(25, endAt - Date.now()));

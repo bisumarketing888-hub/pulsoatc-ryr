@@ -83,6 +83,35 @@ async function startServer() {
   await groupInbox.initFromStorage();
 
   const whatsapp = new StandaloneWhatsAppManager();
+  whatsapp.setProcessedMessageChecker((msgId) => groupInbox.hasProcessedMessageId(msgId));
+
+  const getConfiguredGroupJids = async (): Promise<string[]> => {
+    const settings = await storage.getSettings();
+    if (!settings.autoCaptureGroups) return [];
+    return [
+      settings.zoomGroupJid,
+      settings.mrwGroupJid,
+      settings.domesaGroupJid,
+      settings.tealcaGroupJid,
+    ]
+      .map((j) => String(j || '').trim())
+      .filter((j) => j.endsWith('@g.us'));
+  };
+
+  const runActiveGroupCatchup = async (reason: string) => {
+    try {
+      const flushed = await groupInbox.flushPendingGreenAutoDispatches();
+      const targets = await getConfiguredGroupJids();
+      if (targets.length === 0) {
+        return { requested: false, groupsRequested: 0, flushed, detail: 'Sin grupos configurados.' };
+      }
+      const res = await whatsapp.syncGroupsBacklog(targets, reason);
+      return { ...res, flushed };
+    } catch (err) {
+      console.warn('[PulsoATC Catch-Up] Error sincronizando grupos:', err);
+      return { requested: false, groupsRequested: 0, flushed: 0, detail: 'Error en sincronización.' };
+    }
+  };
 
   // Auto-reconnect saved WhatsApp session on startup (restored from Supabase guiabot_kv or local fallback)
   if (await whatsapp.hasSavedSession()) {
@@ -106,44 +135,50 @@ async function startServer() {
     void handleGracefulShutdown('SIGINT');
   });
 
-  // Flush any green guides that arrived while WhatsApp was briefly reconnecting
+  // On every WhatsApp connection open: flush waiting green guides + actively scan all 4 groups for missed guides
   whatsapp.onConnected(() => {
     void groupInbox.flushPendingGreenAutoDispatches();
+    setTimeout(() => {
+      void runActiveGroupCatchup('auto-inicio');
+    }, 4_000);
+    setTimeout(() => {
+      void runActiveGroupCatchup('force');
+    }, 40_000);
+  });
+
+  // Every 10 minutes while connected: active catch-up sweep across all configured groups
+  whatsapp.onPeriodicSweep(async () => {
+    await runActiveGroupCatchup('barrido-activo-10m');
   });
 
   // 24/7 Group Photo Listener for ZOOM, MRW, DOMESA & TEALCA groups (including self-sent messages from same number)
   whatsapp.onGroupPhoto(
     async (groupJid) => {
-      const settings = await storage.getSettings();
-      if (!settings.autoCaptureGroups) return false;
-      const targets = [
-        settings.zoomGroupJid,
-        settings.mrwGroupJid,
-        settings.domesaGroupJid,
-        settings.tealcaGroupJid,
-      ].filter(Boolean);
-      return targets.includes(groupJid);
+      const targets = await getConfiguredGroupJids();
+      return targets.includes(String(groupJid || '').trim());
     },
     async (photo) => {
       const settings = await storage.getSettings();
+      const jid = String(photo.groupJid || '').trim();
       const courierHint =
-        photo.groupJid === settings.zoomGroupJid
+        jid === String(settings.zoomGroupJid || '').trim()
           ? 'ZOOM'
-          : photo.groupJid === settings.mrwGroupJid
+          : jid === String(settings.mrwGroupJid || '').trim()
           ? 'MRW'
-          : photo.groupJid === settings.domesaGroupJid
+          : jid === String(settings.domesaGroupJid || '').trim()
           ? 'DOMESA'
-          : photo.groupJid === settings.tealcaGroupJid
+          : jid === String(settings.tealcaGroupJid || '').trim()
           ? 'TEALCA'
           : 'OTRO';
 
       groupInbox.enqueueIncomingPhoto({
         messageId: photo.messageId,
-        groupJid: photo.groupJid,
+        groupJid: jid,
         groupName: photo.groupName,
         courierHint,
         imageBuffer: photo.imageBuffer,
         mimeType: photo.mimeType,
+        receivedAt: photo.receivedAt,
       });
     }
   );
@@ -194,7 +229,13 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  // Verify & Run button endpoint (identical behavior to PulsoATC)
+  // Direct manual backlog sync endpoint
+  app.post('/api/guias/group-inbox/sync-backlog', requireAuth, async (_req, res) => {
+    const syncRes = await runActiveGroupCatchup('force');
+    res.json({ ok: true, ...syncRes });
+  });
+
+  // Verify & Run button endpoint (also actively scans all 4 groups for any missed guides!)
   app.post('/api/modules/guias/verify-and-run', requireAuth, async (_req, res) => {
     const settings = await storage.getSettings();
     let waState = await whatsapp.getState();
@@ -203,6 +244,18 @@ async function startServer() {
     if (waState.status !== 'connected' && (await whatsapp.hasSavedSession())) {
       waState = await whatsapp.connect();
       actionsTaken.push('Se intentó reconectar la sesión guardada de WhatsApp desde Supabase.');
+    }
+
+    if (waState.status === 'connected') {
+      const syncRes = await runActiveGroupCatchup('force');
+      if (syncRes.flushed > 0) {
+        actionsTaken.push(`Se reanudó el envío automático de ${syncRes.flushed} guía(s) verde(s) en espera.`);
+      }
+      if (syncRes.requested && syncRes.groupsRequested > 0) {
+        actionsTaken.push(
+          `Escaneo activo solicitado en ${syncRes.groupsRequested} grupo(s) para detectar y enviar guías pendientes.`
+        );
+      }
     }
 
     const hasGemini = Boolean(process.env.GEMINI_API_KEY?.trim());
@@ -237,7 +290,7 @@ async function startServer() {
         label: 'Grupos monitoreados (ZOOM / MRW / DOMESA / TEALCA)',
         status: hasGroups ? 'ok' : 'warn',
         detail: hasGroups
-          ? `Escuchando: ${configuredGroups.join(' · ')}`
+          ? `Escuchando y sincronizando historial en: ${configuredGroups.join(' · ')}`
           : 'Sin grupos asignados aún (puedes configurarlos en Configuración o usar Despacho en Lote).',
       },
     ];
@@ -253,7 +306,7 @@ async function startServer() {
         ? 'warn'
         : 'ok',
       summary: ready
-        ? 'Sistema de Despacho de Guías verificado y operativo.'
+        ? 'Sistema verificado: escaneando grupos de punta a punta para enviar guías pendientes.'
         : 'Falta configurar GEMINI_API_KEY en Render.',
       actionsTaken,
       checks,

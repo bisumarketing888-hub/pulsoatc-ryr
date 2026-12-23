@@ -146,6 +146,8 @@ class GuiasSupabaseStorage implements GuiasStorageAdapter {
   private lastSupabaseProbeAt = 0;
   private lastPruneAt = 0;
   private localCache: LocalStoreData | null = null;
+  private settingsRamCache: AppSettings | null = null;
+  private lastSettingsSyncAt = 0;
   private historyRamCache: DispatchHistoryRecord[] | null = null;
   private historyHydratePromise: Promise<DispatchHistoryRecord[]> | null = null;
   private lastHistorySyncAt = 0;
@@ -176,7 +178,8 @@ class GuiasSupabaseStorage implements GuiasStorageAdapter {
             this.supabaseCfg.dedicated ? '(proyecto dedicado GUIAS_SUPABASE_URL)' : '(compartido)'
           } (guiabot_kv / guiabot_history, bearer=${this.useBearerHeader}).`
         );
-        // Pre-warm RAM history cache on startup so the first History view loads in 1ms
+        // Pre-warm RAM caches on startup so group matching & History respond in ~0ms
+        void this.getSettings();
         void this.hydrateSupabaseHistoryCache();
         void this.pruneOldHistoryIfNeeded();
         return;
@@ -343,11 +346,19 @@ class GuiasSupabaseStorage implements GuiasStorageAdapter {
       try {
         const res = await fetch(
           `${cfg.origin}/rest/v1/guiabot_kv?key=eq.${encodeURIComponent(key)}&select=value&limit=1`,
-          { headers: buildSupabaseHeaders(cfg.apiKey, undefined, this.useBearerHeader) }
+          {
+            headers: buildSupabaseHeaders(cfg.apiKey, undefined, this.useBearerHeader),
+            signal: AbortSignal.timeout(10_000),
+          }
         );
         if (res.ok) {
           const rows = (await res.json()) as Array<{ value?: string }>;
-          return rows[0]?.value ?? null;
+          const val = rows[0]?.value ?? null;
+          if (val !== null) {
+            const local = await this.loadLocal();
+            local.kv[key] = val;
+          }
+          return val;
         }
       } catch (err) {
         console.warn('[GuiasStorage] Supabase getKV fallback a local:', err);
@@ -375,6 +386,7 @@ class GuiasSupabaseStorage implements GuiasStorageAdapter {
             value,
             updated_at: new Date().toISOString(),
           }),
+          signal: AbortSignal.timeout(10_000),
         });
         if (res.ok) {
           const local = await this.loadLocal();
@@ -400,6 +412,7 @@ class GuiasSupabaseStorage implements GuiasStorageAdapter {
           {
             method: 'DELETE',
             headers: buildSupabaseHeaders(cfg.apiKey, undefined, this.useBearerHeader),
+            signal: AbortSignal.timeout(10_000),
           }
         );
       } catch {
@@ -411,29 +424,58 @@ class GuiasSupabaseStorage implements GuiasStorageAdapter {
     await this.flushLocal();
   }
 
-  public async getSettings(): Promise<AppSettings> {
-    const raw = await this.getKV('app_settings');
-    if (raw) {
-      try {
-        const parsed = JSON.parse(raw) as Partial<AppSettings>;
-        const merged = { ...DEFAULT_SETTINGS, ...parsed };
-        // Auto-upgrade legacy unmodified default template to include the 3-day grace period reminder
-        if (
-          typeof merged.messageTemplate === 'string' &&
-          merged.messageTemplate.trim() === PREVIOUS_DEFAULT_MESSAGE_TEMPLATE.trim()
-        ) {
-          merged.messageTemplate = DEFAULT_MESSAGE_TEMPLATE;
-        } else if (typeof merged.messageTemplate === 'string' && /\bvale\b/i.test(merged.messageTemplate)) {
-          merged.messageTemplate =
-            stripValePersonaFromGuideMessage(merged.messageTemplate) || DEFAULT_MESSAGE_TEMPLATE;
-        }
-        return { ...merged, storeName: DEFAULT_SETTINGS.storeName };
-      } catch {
-        return { ...DEFAULT_SETTINGS };
+  private parseSettingsFromRaw(raw: string | null): AppSettings | null {
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as Partial<AppSettings>;
+      const merged = { ...DEFAULT_SETTINGS, ...parsed };
+      if (
+        typeof merged.messageTemplate === 'string' &&
+        merged.messageTemplate.trim() === PREVIOUS_DEFAULT_MESSAGE_TEMPLATE.trim()
+      ) {
+        merged.messageTemplate = DEFAULT_MESSAGE_TEMPLATE;
+      } else if (typeof merged.messageTemplate === 'string' && /\bvale\b/i.test(merged.messageTemplate)) {
+        merged.messageTemplate =
+          stripValePersonaFromGuideMessage(merged.messageTemplate) || DEFAULT_MESSAGE_TEMPLATE;
       }
+      return { ...merged, storeName: DEFAULT_SETTINGS.storeName };
+    } catch {
+      return null;
+    }
+  }
+
+  private async refreshSettingsCacheInBackground(): Promise<AppSettings> {
+    const raw = await this.getKV('app_settings');
+    const parsed = this.parseSettingsFromRaw(raw);
+    if (parsed) {
+      this.settingsRamCache = parsed;
+      this.lastSettingsSyncAt = Date.now();
+      return parsed;
+    }
+    if (this.settingsRamCache) {
+      return this.settingsRamCache;
     }
     const local = await this.loadLocal();
-    return { ...DEFAULT_SETTINGS, ...local.settings, storeName: DEFAULT_SETTINGS.storeName };
+    const fallback = {
+      ...DEFAULT_SETTINGS,
+      ...local.settings,
+      storeName: DEFAULT_SETTINGS.storeName,
+    };
+    this.settingsRamCache = fallback;
+    this.lastSettingsSyncAt = Date.now();
+    return fallback;
+  }
+
+  public async getSettings(): Promise<AppSettings> {
+    if (this.settingsRamCache) {
+      if (Date.now() - this.lastSettingsSyncAt > 60_000) {
+        this.lastSettingsSyncAt = Date.now();
+        void this.refreshSettingsCacheInBackground();
+      }
+      return { ...this.settingsRamCache };
+    }
+    const loaded = await this.refreshSettingsCacheInBackground();
+    return { ...loaded };
   }
 
   public async saveSettings(partial: Partial<AppSettings>): Promise<AppSettings> {
@@ -466,6 +508,9 @@ class GuiasSupabaseStorage implements GuiasStorageAdapter {
         (partial.messageTemplate ?? current.messageTemplate).trim() ||
         DEFAULT_MESSAGE_TEMPLATE,
     };
+
+    this.settingsRamCache = next;
+    this.lastSettingsSyncAt = Date.now();
 
     await this.setKV('app_settings', JSON.stringify(next));
     const local = await this.loadLocal();
@@ -508,6 +553,7 @@ class GuiasSupabaseStorage implements GuiasStorageAdapter {
         params.set('limit', '1000');
         const res = await fetch(`${cfg.origin}/rest/v1/guiabot_history?${params.toString()}`, {
           headers: buildSupabaseHeaders(cfg.apiKey, undefined, this.useBearerHeader),
+          signal: AbortSignal.timeout(12_000),
         });
         if (res.ok) {
           const rows = (await res.json()) as Array<{ payload?: DispatchHistoryRecord }>;
@@ -571,6 +617,7 @@ class GuiasSupabaseStorage implements GuiasStorageAdapter {
             tracking_number: cleanRecord.trackingNumber,
             payload: cleanRecord,
           }),
+          signal: AbortSignal.timeout(12_000),
         });
         if (!res.ok) {
           console.warn(
@@ -588,6 +635,7 @@ class GuiasSupabaseStorage implements GuiasStorageAdapter {
           void fetch(`${cfg.origin}/rest/v1/guiabot_history?${dupParams.toString()}`, {
             method: 'DELETE',
             headers: buildSupabaseHeaders(cfg.apiKey, undefined, this.useBearerHeader),
+            signal: AbortSignal.timeout(10_000),
           }).catch(() => {});
         }
       } catch (err) {
